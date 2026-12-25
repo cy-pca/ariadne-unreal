@@ -1,0 +1,31 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "0.1.0",
+	"FriendlyName": "Ariadne for Unreal",
+	"Description": "Runs Ariadne (.ari) documents in Unreal Engine through libcvc's Ariadne runtime, loaded at run time from cvc_ue.dll.",
+	"Category": "Simulation",
+	"CreatedBy": "CyberPC Angel, LLC",
+	"CreatedByURL": "https://github.com/cy-pca/ariadne-unreal",
+	"DocsURL": "https://github.com/cy-pca/ariadne-unreal",
+	"MarketplaceURL": "",
+	"SupportURL": "https://github.com/cy-pca/ariadne-unreal/issues",
+	"EngineVersion": "5.7.0",
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": true,
+	"Installed": false,
+	"SupportedTargetPlatforms": [
+		"Win64"
+	],
+	"Modules": [
+		{
+			"Name": "AriadneCore",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"PlatformAllowList": [
+				"Win64"
+			]
+		}
+	]
+}

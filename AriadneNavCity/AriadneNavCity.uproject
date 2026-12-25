@@ -1,0 +1,26 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "5.7",
+	"Category": "",
+	"Description": "Sample project for the AriadneUnreal plugin: libcvc's nav city documents in Unreal.",
+	"Modules": [
+		{
+			"Name": "AriadneNavCity",
+			"Type": "Runtime",
+			"LoadingPhase": "Default"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "AriadneUnreal",
+			"Enabled": true
+		},
+		{
+			"Name": "AndroidFileServer",
+			"Enabled": false
+		}
+	],
+	"AdditionalPluginDirectories": [
+		"../Plugins"
+	]
+}

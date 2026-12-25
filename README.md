@@ -30,6 +30,53 @@ Planned, in order:
 5. B4: a graphics pass (Lumen, virtual shadow maps, materials) and parity screenshots against
    `arigl`.
 
+## Building (Windows, Unreal Engine 5.7)
+
+Needs Visual Studio 2022 with the C++ tools, Unreal Engine 5.7, and the
+[cvcpkg](https://github.com/cy-pca/cvcpkg) CLI.
+
+1. **libcvc**, from cvcpkg, into a prefix outside the repository:
+
+   ```
+   cvcpkg install libcvc cmake ninja --prefix C:\src\ariadne-unreal-deps
+   ```
+
+2. **The shim.** `shim\build.cmd` configures, builds and stages it: `cvc_ue.dll`, `cvc.dll` and
+   every DLL they load go to `Plugins\AriadneUnreal\Binaries\ThirdParty\CvcUe\Win64`, and libcvc's
+   component documents to `...\CvcUe\share` (all ignored by git).
+
+   ```
+   shim\build.cmd C:\src\ariadne-unreal-deps
+   ```
+
+3. **The documents.** The nav documents are libcvc's examples. Fetch them at the libcvc release the
+   shim is built against (into `AriadneNavCity\Documents`, ignored by git):
+
+   ```
+   sh shim/tools/fetch-nav-documents.sh v4.0.23
+   ```
+
+4. **The console test.** `cvc_ue_report` loads a document through the C API, steps it headless
+   and prints what its scene holds. `ctest` runs it on `nav_city_drive.ari` and
+   `nav_fleet_swarm.ari` when the build was given the documents' directory
+   (`shim\build.cmd <deps> <documents dir>`):
+
+   ```
+   set PATH=C:\src\ariadne-unreal-deps\bin;%PATH%
+   shim\build\cvc_ue_report.exe --net-allow https://cvcpkg.org AriadneNavCity\Documents\nav_fleet_swarm.ari
+   ```
+
+5. **The editor**, with the plugin:
+
+   ```
+   "C:\Program Files\Epic Games\UE_5.7\Engine\Build\BatchFiles\Build.bat" AriadneNavCityEditor Win64 Development -Project=%CD%\AriadneNavCity\AriadneNavCity.uproject
+   ```
+
+   Then, in the editor's console: `ariadne.report Documents/nav_fleet_swarm.ari`. The report goes
+   to the Output Log (`LogAriadne`). The sample project turns the network on for
+   `https://cvcpkg.org` (`ariadne.net_allow` in `Config/DefaultEngine.ini`), where the documents'
+   data comes from; the first run downloads it, later runs read the local cache.
+
 ## Licensing
 
 This repository is MIT-licensed (see `LICENSE`).
