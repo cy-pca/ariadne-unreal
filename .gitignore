@@ -1,0 +1,31 @@
+# Unreal build and editor output, in the sample project and in every plugin. These are directory
+# patterns for UBT's and the editor's own folders only: nothing here may match a folder under
+# Source/, so new source files are never ignored by accident.
+Binaries/
+Intermediate/
+Saved/
+DerivedDataCache/
+
+# Project files UBT generates.
+.vs/
+.vscode/
+.idea/
+*.sln
+*.code-workspace
+*.VC.db
+*.VC.opendb
+*.suo
+*.sdf
+*.opensdf
+
+# The shim's CMake build trees and local cvcpkg prefixes.
+/shim/build*/
+/build/
+/deps/
+.cvcpkg/
+*.log
+
+# Scenes and vehicles come from cvcpkg at run time. A city bundle carries Esri satellite imagery,
+# which must never be committed here (see README.md).
+cvc-scenes/
+austin_south*/
