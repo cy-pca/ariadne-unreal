@@ -25,6 +25,9 @@ DerivedDataCache/
 .cvcpkg/
 *.log
 
+# libcvc's example documents, fetched by shim/tools/fetch-nav-documents.sh.
+/AriadneNavCity/Documents/
+
 # Scenes and vehicles come from cvcpkg at run time. A city bundle carries Esri satellite imagery,
 # which must never be committed here (see README.md).
 cvc-scenes/
