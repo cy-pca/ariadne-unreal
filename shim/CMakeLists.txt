@@ -12,13 +12,14 @@
 # libcvc's component documents to share/libcvc/ariadne (libcvc finds them beside cvc.dll, at
 # <cvc.dll>/../share/libcvc/ariadne).
 cmake_minimum_required(VERSION 3.24)
-project(cvc_ue VERSION 0.1.0 LANGUAGES C CXX)
+project(cvc_ue VERSION 0.2.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_C_STANDARD 99)
 
-find_package(cvc 4.0.23 REQUIRED CONFIG)
+# 4.0.24 is the first libcvc with the SceneMirror (cvc/ariadne/scene_mirror.h).
+find_package(cvc 4.0.24 REQUIRED CONFIG)
 # The prefix libcvc came from: its bin/ holds the DLLs cvc_ue.dll needs at run time.
 get_filename_component(CVC_UE_LIBCVC_PREFIX "${cvc_DIR}/../../.." ABSOLUTE)
 message(STATUS "cvc_ue: libcvc ${cvc_VERSION} from ${CVC_UE_LIBCVC_PREFIX}")
@@ -30,8 +31,10 @@ if(CMAKE_INSTALL_PREFIX_INITIALIZED_TO_DEFAULT)
   set(CMAKE_INSTALL_PREFIX "${_cvc_ue_stage}" CACHE PATH "Where cmake --install stages" FORCE)
 endif()
 
-add_library(cvc_ue SHARED src/cvc_ue.cpp "${CVC_UE_INCLUDE_DIR}/cvc_ue.h")
+add_library(cvc_ue SHARED src/cvc_ue.cpp src/scene.cpp src/runtime.h
+            "${CVC_UE_INCLUDE_DIR}/cvc_ue.h")
 target_include_directories(cvc_ue PUBLIC "$<BUILD_INTERFACE:${CVC_UE_INCLUDE_DIR}>")
+target_compile_definitions(cvc_ue PRIVATE CVC_UE_BUILDING=1)
 target_link_libraries(cvc_ue PRIVATE cvc::cvc)
 set_target_properties(cvc_ue PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(MSVC)
@@ -43,22 +46,35 @@ target_link_libraries(cvc_ue_report PRIVATE cvc_ue)
 
 # --- tests --------------------------------------------------------------------------------------
 # The nav documents are libcvc's examples (examples/ariadne/documents at the installed version):
-# point CVC_UE_DOCUMENTS_DIR at them (tools/fetch-nav-documents.sh fetches them). The first run
-# downloads the Austin bundle and the Humvee from cvcpkg.org; later runs read the local cache.
+# point CVC_UE_DOCUMENTS_DIR at them (tools/fetch-nav-documents.sh fetches them). Each runs twice:
+# with the network off, on the city it makes itself, and with it on for cvcpkg.org, where the first
+# run downloads the Austin bundle and the Humvee and later runs read the local cache. Both drain
+# the scene every frame. swarm.lockstep makes a swarm's frames the same on every machine.
 set(CVC_UE_DOCUMENTS_DIR "" CACHE PATH "Directory holding libcvc's nav_*.ari example documents")
 enable_testing()
 if(CVC_UE_DOCUMENTS_DIR)
-  set(_env "PATH=path_list_prepend:${CVC_UE_LIBCVC_PREFIX}/bin")
-  add_test(NAME nav_city_drive
-           COMMAND cvc_ue_report --quiet --net-allow https://cvcpkg.org --frames 120
-                   --expect-nodes 10 --expect-data-ready 1
-                   "${CVC_UE_DOCUMENTS_DIR}/nav_city_drive.ari")
-  add_test(NAME nav_fleet_swarm
-           COMMAND cvc_ue_report --quiet --net-allow https://cvcpkg.org --frames 120
-                   --expect-nodes 1 --expect-data-ready 1 --expect-vehicles 1 --expect-ticks 1
-                   "${CVC_UE_DOCUMENTS_DIR}/nav_fleet_swarm.ari")
-  set_tests_properties(nav_city_drive nav_fleet_swarm PROPERTIES
-                       ENVIRONMENT_MODIFICATION "${_env}" TIMEOUT 1200)
+  function(cvc_ue_document_test name document)
+    add_test(NAME ${name} COMMAND cvc_ue_report --quiet --frames 120 --expect-lights 1 ${ARGN}
+                                  "${CVC_UE_DOCUMENTS_DIR}/${document}.ari")
+    set_tests_properties(${name} PROPERTIES TIMEOUT 1200
+                         ENVIRONMENT_MODIFICATION
+                         "PATH=path_list_prepend:${CVC_UE_LIBCVC_PREFIX}/bin")
+  endfunction()
+  set(_net --net-allow https://cvcpkg.org --expect-data-ready 1)
+  set(_drive --set swarm.lockstep=1 --expect-nodes 10 --expect-instances 60 --expect-moving 30)
+  set(_swarm --set swarm.lockstep=1 --expect-nodes 10 --expect-instances 800 --expect-moving 400)
+  set(_fleet --expect-nodes 1 --expect-vehicles 240 --expect-ticks 1 --expect-instances 240
+             --expect-moving 120 --expect-mesh land_terrain --expect-mesh rally_0_ball)
+  cvc_ue_document_test(nav_city_drive_offline nav_city_drive --fetch-timeout 0 ${_drive}
+                       --expect-triangles 1000)
+  cvc_ue_document_test(nav_city_swarm_offline nav_city_swarm --fetch-timeout 0 ${_swarm}
+                       --expect-triangles 1000)
+  cvc_ue_document_test(nav_fleet_swarm_offline nav_fleet_swarm --fetch-timeout 0 ${_fleet})
+  cvc_ue_document_test(nav_city_drive nav_city_drive ${_net} ${_drive}
+                       --expect-textured city_terrain)
+  cvc_ue_document_test(nav_city_swarm nav_city_swarm ${_net} ${_swarm}
+                       --expect-textured city_terrain)
+  cvc_ue_document_test(nav_fleet_swarm nav_fleet_swarm ${_net} ${_fleet})
 endif()
 
 # --- staging into the plugin --------------------------------------------------------------------

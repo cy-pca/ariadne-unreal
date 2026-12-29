@@ -1,28 +1,20 @@
 // cvc_ue.dll: the C ABI over libcvc's Ariadne runtime that the Unreal plugin loads (cvc_ue.h).
 //
-// B0: a runtime is a cvc::app plus a cvc::ariadne::AppRuntime with no SceneAdapter. AppRuntime
-// then runs a scene's world (physics, the world's vehicles) itself, headless, and draws nothing
-// (app_runtime.h, scene_world()). The runtime still claims the gl.scene capability, so a document
-// whose requires: lists it (every nav document does) loads: the Unreal plugin is the host that
-// will draw its scene, and until it does (the mirror scene adapter, B1) the report below says what
-// that scene holds.
+// A runtime is a cvc::app, a cvc::ariadne::MirrorSceneAdapter and the AppRuntime that runs a
+// document with it: the adapter runs the scene (its clock, its physics, its swarms, its cameras) as
+// arigl does and keeps it as a SceneMirror, a renderer-neutral tree (mirror_scene_adapter.h).
+// cvc_ue_drain (scene.cpp) hands the host what changed in it. The adapter is also what gives the
+// runtime the gl.scene capability, which every nav document requires.
 //
 // Every entry point catches everything: no C++ exception crosses the C boundary.
 
-#define CVC_UE_BUILDING 1
-#include "cvc_ue.h"
+#include "runtime.h"
 
-#include <cvc/ariadne/app_runtime.h>
-#include <cvc/ariadne/data.h>
-#include <cvc/ariadne/loader.h>
 #include <cvc/ariadne/net_host.h>
-#include <cvc/ariadne/scene.h>
 #include <cvc/ariadne/scene_world.h>
 #include <cvc/ariadne/world_vehicles.h>
-#include <cvc/core/app.h>
 #include <cvc/core/config.h>
 #include <cvc/physics/world.h>
-#include <cvc/state/state.h>
 
 #include <algorithm>
 #include <cctype>
@@ -149,23 +141,22 @@ void preload_delay_imports() {
 }
 #endif
 
-// The most warnings a runtime keeps for its text report (the count keeps going).
-constexpr std::size_t kKeptWarnings = 64;
-
 thread_local std::string g_create_error;
 
-// What the load hook saw of the parsed document.
-struct SceneSummary {
-  int nodes = 0;
-  int top_nodes = 0;
-  int custom_nodes = 0;
-  int lights = 0;
-  int cameras = 0;
-  int extra_scenes = 0;
-  std::map<std::string, int> node_types; // type -> count
-  std::vector<ari::SceneData> data;      // the document's data: entries
-  std::string name;                      // meta: name
-};
+void find_data_nodes(const std::vector<ari::SceneNode> &nodes, const std::string &prefix,
+                     std::map<std::string, DataNode> &out) {
+  for (const ari::SceneNode &n : nodes) {
+    if (!n.source_data.empty()) {
+      DataNode d;
+      d.source = ari::resolve_bind(prefix, n.source_data[0] == '/' ? n.source_data
+                                                                   : "data." + n.source_data);
+      d.tint_satellite = n.props.str("tint") == "satellite";
+      d.live_texture = !n.material_texture_stream.empty();
+      out[n.id] = std::move(d);
+    }
+    find_data_nodes(n.children, prefix, out);
+  }
+}
 
 void count_nodes(const std::vector<ari::SceneNode> &nodes, const std::set<std::string> &customs,
                  SceneSummary &s) {
@@ -197,56 +188,6 @@ std::vector<std::string> split_list(const std::string &text) {
 
 } // namespace
 
-struct cvc_ue_runtime {
-  std::string prefix;
-  std::unique_ptr<cvc::app> app;
-  std::unique_ptr<ari::AppRuntime> art; // destroyed before app (declared after it)
-  std::string error;
-  cvc_ue_log_fn log = nullptr;
-  void *log_user = nullptr;
-  bool loaded = false;
-  std::string document;
-  std::uint64_t frames = 0;
-  SceneSummary scene;
-  std::size_t warning_count = 0;
-  std::vector<std::string> warnings; // the first kKeptWarnings since the load
-
-  void emit(int32_t level, const std::string &msg) {
-    if (log)
-      log(log_user, level, msg.c_str());
-  }
-  void warn(const std::string &w) {
-    ++warning_count;
-    if (warnings.size() < kKeptWarnings)
-      warnings.push_back(w);
-    emit(CVC_UE_LOG_WARNING, w);
-  }
-  int32_t fail(int32_t code, std::string msg) {
-    error = std::move(msg);
-    emit(CVC_UE_LOG_ERROR, error);
-    return code;
-  }
-  // The data: entry `name`'s store node (its status, files, ...), "" when it has none.
-  std::string data_node(const std::string &name) const {
-    const std::string link = (prefix.empty() ? std::string() : prefix + ".") + "data." + name;
-    return art ? art->data_store()->resolve(link) : std::string();
-  }
-  std::string state_value(const std::string &key) const {
-    if (key.empty())
-      return std::string();
-    return cvc::state::instance(*app)(key).value();
-  }
-};
-
-#define CVC_UE_GUARD(rt, body)                                                                      \
-  try {                                                                                            \
-    body                                                                                           \
-  } catch (const std::exception &e) {                                                              \
-    return (rt)->fail(CVC_UE_E_RUNTIME, std::string("libcvc: ") + e.what());                       \
-  } catch (...) {                                                                                  \
-    return (rt)->fail(CVC_UE_E_RUNTIME, "libcvc: unknown exception");                              \
-  }
-
 extern "C" {
 
 uint32_t cvc_ue_api_version(void) { return CVC_UE_API_VERSION; }
@@ -262,9 +203,9 @@ cvc_ue_runtime *cvc_ue_create(const char *prefix) {
     auto rt = std::make_unique<cvc_ue_runtime>();
     rt->prefix = (prefix && *prefix) ? prefix : "ui";
     rt->app = std::make_unique<cvc::app>();
-    rt->art = std::make_unique<ari::AppRuntime>(*rt->app, rt->prefix);
-    // The host that draws the scene is Unreal (see the top of this file).
-    rt->art->runtime().set_scene_capable(true);
+    rt->scene_adapter = std::make_unique<ari::MirrorSceneAdapter>(*rt->app);
+    rt->scene_adapter->set_fixed_dt(0.0); // time passes only as cvc_ue_tick and cvc_ue_step say
+    rt->art = std::make_unique<ari::AppRuntime>(*rt->app, rt->prefix, rt->scene_adapter.get());
     cvc_ue_runtime *raw = rt.get();
     rt->art->set_warning_listener([raw](const std::string &w) { raw->warn(w); });
     rt->art->set_print_listener(
@@ -283,6 +224,8 @@ cvc_ue_runtime *cvc_ue_create(const char *prefix) {
       s.data = lr.scene.data;
       s.name = lr.meta.name;
       raw->scene = std::move(s);
+      raw->data_nodes.clear();
+      find_data_nodes(lr.scene.nodes, raw->prefix, raw->data_nodes);
     });
     g_create_error.clear();
     return rt.release();
@@ -299,6 +242,7 @@ void cvc_ue_destroy(cvc_ue_runtime *rt) {
     return;
   try {
     rt->art.reset();
+    rt->scene_adapter.reset();
     rt->app.reset();
   } catch (...) {
     // Nothing can be reported from a destructor; the memory goes either way.
@@ -361,15 +305,14 @@ int32_t cvc_ue_load(cvc_ue_runtime *rt, const char *path) {
   rt->warning_count = 0;
   rt->warnings.clear();
   rt->scene = SceneSummary{};
+  rt->drain_state.reset();
   try {
     std::vector<std::string> warns = rt->art->load(path);
     for (const std::string &w : warns)
       rt->warn(w);
     rt->document = path;
     rt->loaded = true;
-    // Step only when asked (cvc_ue_step): the same N frames give the same world on every host.
-    rt->art->pause_world(true);
-    rt->art->drain(); // the world anchors on the paused clock
+    rt->frame(0.0); // the scene as it opens; no time passes
     rt->error.clear();
     return CVC_UE_OK;
   } catch (const std::exception &e) {
@@ -405,8 +348,21 @@ int32_t cvc_ue_fetch_data(cvc_ue_runtime *rt, double timeout_seconds) {
       if (store->wait(node, std::max(0.0, left)))
         ++ready;
     }
-    rt->art->drain(); // the document sees what finished
+    rt->frame(0.0); // the document sees what finished
     return ready;
+  })
+}
+
+int32_t cvc_ue_tick(cvc_ue_runtime *rt, double dt_seconds) {
+  if (!rt || !(dt_seconds >= 0.0)) // (a NaN too)
+    return CVC_UE_E_ARG;
+  if (!rt->loaded || rt->draining)
+    return rt->fail(CVC_UE_E_STATE, rt->draining ? "tick: called from a drain's visitor"
+                                                 : "tick: no document is loaded");
+  CVC_UE_GUARD(rt, {
+    rt->frame(dt_seconds);
+    ++rt->frames;
+    return CVC_UE_OK;
   })
 }
 
@@ -415,12 +371,43 @@ int32_t cvc_ue_step(cvc_ue_runtime *rt, uint32_t frames) {
     return CVC_UE_E_ARG;
   if (!rt->loaded)
     return rt->fail(CVC_UE_E_STATE, "step: no document is loaded");
+  for (uint32_t i = 0; i < frames; ++i)
+    if (const int32_t rc = cvc_ue_tick(rt, kStepSeconds); rc != CVC_UE_OK)
+      return rc;
+  return CVC_UE_OK;
+}
+
+int32_t cvc_ue_set_aspect(cvc_ue_runtime *rt, const char *viewer, double aspect) {
+  if (!rt || !(aspect >= 0.0))
+    return CVC_UE_E_ARG;
   CVC_UE_GUARD(rt, {
-    for (uint32_t i = 0; i < frames; ++i) {
-      rt->art->step_world(1);
-      rt->art->drain();
-      ++rt->frames;
+    rt->scene_adapter->set_aspect(viewer && *viewer ? viewer : "main", aspect);
+    return CVC_UE_OK;
+  })
+}
+
+int64_t cvc_ue_state_get(cvc_ue_runtime *rt, const char *key, char *buf, size_t cap) {
+  if (!rt || !key || !*key)
+    return CVC_UE_E_ARG;
+  CVC_UE_GUARD(rt, {
+    const std::string value =
+        ari::read_or<std::string>(*rt->app, ari::resolve_bind(rt->prefix, key), std::string());
+    if (buf && cap > 0) {
+      const std::size_t n = std::min(value.size(), cap - 1);
+      std::memcpy(buf, value.data(), n);
+      buf[n] = '\0';
     }
+    return static_cast<int64_t>(value.size());
+  })
+}
+
+int32_t cvc_ue_state_set(cvc_ue_runtime *rt, const char *key, const char *value) {
+  if (!rt || !key || !*key || !value)
+    return CVC_UE_E_ARG;
+  if (rt->draining)
+    return rt->fail(CVC_UE_E_STATE, "state_set: called from a drain's visitor");
+  CVC_UE_GUARD(rt, {
+    ari::write<std::string>(*rt->app, ari::resolve_bind(rt->prefix, key), value);
     return CVC_UE_OK;
   })
 }
@@ -454,6 +441,17 @@ int32_t cvc_ue_get_report(cvc_ue_runtime *rt, cvc_ue_report *out) {
       }
     }
     r.warnings = static_cast<int32_t>(rt->warning_count);
+    const ari::SceneMirror &mirror = rt->scene_adapter->mirror();
+    const ari::SceneMirror::stats m = mirror.count();
+    r.mirror_nodes = static_cast<int32_t>(m.nodes);
+    r.mirror_groups = static_cast<int32_t>(m.groups);
+    r.mirror_meshes = static_cast<int32_t>(m.meshes);
+    r.mirror_instance_nodes = static_cast<int32_t>(m.instance_nodes);
+    r.mirror_line_nodes = static_cast<int32_t>(m.lines);
+    r.mirror_point_nodes = static_cast<int32_t>(m.points);
+    r.mirror_cameras = static_cast<int32_t>(mirror.cameras().size());
+    r.mirror_triangles = m.triangles;
+    r.mirror_instances = m.instances;
     const std::size_t n = std::min<std::size_t>(out->struct_size, sizeof(cvc_ue_report));
     std::memcpy(out, &r, n);
     out->struct_size = static_cast<uint32_t>(n);
@@ -505,6 +503,11 @@ int64_t cvc_ue_report_text(cvc_ue_runtime *rt, char *buf, size_t cap) {
       o << ", tick " << r.world_tick << ", " << r.world_bodies << " bodies, " << r.world_vehicles
         << " vehicles";
     o << "\n";
+    o << "mirror: " << r.mirror_nodes << " nodes (" << r.mirror_groups << " groups, "
+      << r.mirror_meshes << " meshes, " << r.mirror_instance_nodes << " of instances, "
+      << r.mirror_line_nodes << " of lines, " << r.mirror_point_nodes << " of points), "
+      << r.mirror_triangles << " triangles, " << r.mirror_instances << " instances, "
+      << r.mirror_cameras << " cameras\n";
 #if defined(_WIN32)
     for (const std::string &note : g_dll_notes)
       o << "dll: " << note << "\n";

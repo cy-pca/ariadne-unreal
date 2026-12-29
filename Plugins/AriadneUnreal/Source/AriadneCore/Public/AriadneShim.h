@@ -16,7 +16,12 @@
 	X(set_args)                                                                                    \
 	X(load)                                                                                        \
 	X(fetch_data)                                                                                  \
+	X(tick)                                                                                        \
 	X(step)                                                                                        \
+	X(set_aspect)                                                                                  \
+	X(state_get)                                                                                   \
+	X(state_set)                                                                                   \
+	X(drain)                                                                                       \
 	X(get_report)                                                                                  \
 	X(report_text)
 
