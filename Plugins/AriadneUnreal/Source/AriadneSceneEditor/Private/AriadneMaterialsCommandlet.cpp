@@ -4,12 +4,14 @@
 #include "MaterialEditingLibrary.h"
 #include "Materials/Material.h"
 #include "Materials/MaterialExpressionAdd.h"
+#include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
 #include "Materials/MaterialExpressionLinearInterpolate.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionPerInstanceCustomData.h"
 #include "Materials/MaterialExpressionPower.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionScreenPosition.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionVertexColor.h"
@@ -157,6 +159,29 @@ UMaterial* MakeMaster()
 	return Material;
 }
 
+// A document's background: its two (display) colours, one at the top of the picture and one at the
+// bottom, whatever the camera looks at.
+UMaterial* MakeBackground()
+{
+	UMaterial* Material = Asset<UMaterial>(TEXT("M_AriadneBackground"));
+	Lib::DeleteAllMaterialExpressions(Material);
+	Material->SetShadingModel(MSM_Unlit);
+	Material->TwoSided = true; // seen from inside its sphere
+	// Not a sky to Unreal: the sky light would then see this mesh's sky in place of the atmosphere's.
+	Material->bIsSky = false;
+
+	const FGraph G{Material};
+	UMaterialExpressionComponentMask* Down = G.Node<UMaterialExpressionComponentMask>();
+	Down->Input.Connect(0, G.Node<UMaterialExpressionScreenPosition>()); // ViewportUV
+	Down->R = false;
+	Down->G = true;
+	G.Output(G.ToLinear(G.Lerp(G.Vector(TEXT("Top"), FLinearColor(0.6f, 0.7f, 0.9f)),
+				 G.Vector(TEXT("Bottom"), FLinearColor(0.9f, 0.9f, 0.9f)), Down)),
+		MP_EmissiveColor);
+	Lib::RecompileMaterial(Material);
+	return Material;
+}
+
 UMaterialInstanceConstant* MakeInstance(const TCHAR* Name, UMaterial* Master)
 {
 	UMaterialInstanceConstant* Instance = Asset<UMaterialInstanceConstant>(Name);
@@ -180,5 +205,5 @@ int32 UAriadneMaterialsCommandlet::Main(const FString& Params)
 	Unlit->SetScalarParameterValueEditorOnly(FMaterialParameterInfo(TEXT("EmitColor")), 1.0f);
 	Lib::UpdateMaterialInstance(Unlit);
 
-	return Save(Master) && Save(Translucent) && Save(Unlit) ? 0 : 1;
+	return Save(Master) && Save(Translucent) && Save(Unlit) && Save(MakeBackground()) ? 0 : 1;
 }

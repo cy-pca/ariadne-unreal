@@ -158,6 +158,23 @@ void find_data_nodes(const std::vector<ari::SceneNode> &nodes, const std::string
   }
 }
 
+void find_worlds(const std::vector<ari::SceneNode> &nodes, std::map<std::string, int> &out) {
+  for (const ari::SceneNode &n : nodes) {
+    if (n.type == "generated_world") // (its texture: key, as cvcGL's generated_world reads it)
+      out[n.id] = std::clamp(static_cast<int>(n.props.num("texture", 2048.0)), 256, 4096);
+    find_worlds(n.children, out);
+  }
+}
+
+void find_swarms(const std::vector<ari::SceneNode> &nodes, const std::string &prefix,
+                 std::vector<std::string> &out) {
+  for (const ari::SceneNode &n : nodes) {
+    if (n.type == "nav_swarm")
+      out.push_back(ari::resolve_bind(prefix, n.props.str("keys", "swarm")));
+    find_swarms(n.children, prefix, out);
+  }
+}
+
 void count_nodes(const std::vector<ari::SceneNode> &nodes, const std::set<std::string> &customs,
                  SceneSummary &s) {
   for (const ari::SceneNode &n : nodes) {
@@ -226,6 +243,10 @@ cvc_ue_runtime *cvc_ue_create(const char *prefix) {
       raw->scene = std::move(s);
       raw->data_nodes.clear();
       find_data_nodes(lr.scene.nodes, raw->prefix, raw->data_nodes);
+      raw->worlds.clear();
+      find_worlds(lr.scene.nodes, raw->worlds);
+      raw->swarms.clear();
+      find_swarms(lr.scene.nodes, raw->prefix, raw->swarms);
     });
     g_create_error.clear();
     return rt.release();
@@ -349,6 +370,16 @@ int32_t cvc_ue_fetch_data(cvc_ue_runtime *rt, double timeout_seconds) {
         ++ready;
     }
     rt->frame(0.0); // the document sees what finished
+    // A swarm builds its world from its city on a thread of its own, and is in the scene only then.
+    const auto building = [rt] {
+      return std::any_of(rt->swarms.begin(), rt->swarms.end(), [rt](const std::string &keys) {
+        return ari::read_or<int>(*rt->app, keys + cvc::state::SEPARATOR + "stats.building", 0) != 0;
+      });
+    };
+    while (building() && std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      rt->frame(0.0);
+    }
     return ready;
   })
 }

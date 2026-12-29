@@ -26,16 +26,24 @@ libcvc's own `arigl` host runs today.
 - **`AriadneNavCity/`** is a sample project that enables the plugin and opens a document as it
   starts.
 
+Done so far:
+
+- B0: the shim loads a document headless and reports its scene; the plugin prints the same report
+  from a console command.
+- B1: the document's scene in Unreal, drained from libcvc's `SceneMirror` each frame: the city, its
+  lights and its camera. Vehicles are boxes of their own size and colour.
+
+The two documents' own cities (network off), `arigl` on the left and Unreal on the right:
+
+![nav_fleet_swarm.ari in arigl and in Unreal](docs/b1-fleet.png)
+![nav_city_drive.ari in arigl and in Unreal](docs/b1-drive.png)
+
 Planned, in order:
 
-1. B0: the shim loads a document headless and reports its scene; the plugin prints the same
-   report from a console command.
-2. B1: a mirror scene adapter in the shim, drained each frame: the static city, its lights and
-   its camera in Unreal.
-3. B2: vehicles (the Humvee rig, wheels steered and rolled by libcvc) and swarms (instanced).
-4. B3: Ariadne's UI: Slate/UMG by default, ImGui as an alternative chosen at run time
+1. B2: vehicles (the Humvee rig, wheels steered and rolled by libcvc) and swarms (instanced).
+2. B3: Ariadne's UI: Slate/UMG by default, ImGui as an alternative chosen at run time
    (`ariadne.ui=slate|imgui`).
-5. B4: a graphics pass (Lumen, virtual shadow maps, materials) and parity screenshots against
+3. B4: a graphics pass (Lumen, virtual shadow maps, materials) and parity screenshots against
    `arigl`.
 
 ## Building (Windows, Unreal Engine 5.7)
@@ -49,6 +57,10 @@ Needs Visual Studio 2022 with the C++ tools, Unreal Engine 5.7, and the
    cvcpkg install libcvc cmake ninja --prefix C:\src\ariadne-unreal-deps
    ```
 
+   The shim needs libcvc 4.0.24, the first with `SceneMirror`. Until that is released, build
+   libcvc's core (no VTK) from [transfix/libcvc#2128](https://github.com/transfix/libcvc/pull/2128)
+   and install it into the prefix instead.
+
 2. **The shim.** `shim\build.cmd` configures, builds and stages it: `cvc_ue.dll`, `cvc.dll` and
    every DLL they load go to `Plugins\AriadneUnreal\Binaries\ThirdParty\CvcUe\Win64`, and libcvc's
    component documents to `...\CvcUe\share` (all ignored by git).
@@ -57,11 +69,12 @@ Needs Visual Studio 2022 with the C++ tools, Unreal Engine 5.7, and the
    shim\build.cmd C:\src\ariadne-unreal-deps
    ```
 
-3. **The documents.** The nav documents are libcvc's examples. Fetch them at the libcvc release the
-   shim is built against (into `AriadneNavCity\Documents`, ignored by git):
+3. **The documents.** The nav documents are libcvc's examples. Fetch them (into
+   `AriadneNavCity\Documents`, ignored by git) as they are in the libcvc the shim is built against;
+   the script takes a release's tag or a commit, and has that commit as its default:
 
    ```
-   sh shim/tools/fetch-nav-documents.sh v4.0.23
+   sh shim/tools/fetch-nav-documents.sh
    ```
 
 4. **The console test.** `cvc_ue_report` loads a document through the C API, steps it headless
@@ -100,11 +113,16 @@ A picture from the command line, to set beside `arigl snapshot --width 960 --hei
 UnrealEditor.exe %CD%\AriadneNavCity\AriadneNavCity.uproject -game -windowed -ResX=960 -ResY=540 -ini:Engine:[ConsoleVariables]:ariadne.document= "-ExecCmds=ariadne.open Documents/nav_city_drive.ari -- --no-ui,ariadne.shot drive.png 120 -quit"
 ```
 
+The look can be changed before a document is opened: `ariadne.sun` and `ariadne.sky` scale the
+light of its sun and of the sky, and `ariadne.background 0` shows the sky behind the scene in place
+of the document's own colours.
+
 ## Materials
 
 `M_Ariadne` is the one master material, with a parameter for each thing a document's `material:`
-says; `MI_AriadneTranslucent` and `MI_AriadneUnlit` are instances of it. They are made by code
-(`Source/AriadneSceneEditor`). To change them, edit it and run:
+says; `MI_AriadneTranslucent` and `MI_AriadneUnlit` are instances of it. `M_AriadneBackground` is
+the gradient a document has behind its scene. All are made by code (`Source/AriadneSceneEditor`).
+To change them, edit it and run:
 
 ```
 UnrealEditor-Cmd.exe %CD%\AriadneNavCity\AriadneNavCity.uproject -run=AriadneMaterials

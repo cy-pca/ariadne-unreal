@@ -62,6 +62,8 @@ struct cvc_ue_runtime {
   std::uint64_t frames = 0;
   SceneSummary scene;
   std::map<std::string, DataNode> data_nodes; // by scene node id
+  std::map<std::string, int> worlds;          // each generated_world node: its ground texture's size
+  std::vector<std::string> swarms;            // each nav_swarm node's state keys (SceneSwarm)
   std::shared_ptr<void> drain_state;          // what cvc_ue_drain keeps between frames (scene.cpp)
   std::size_t warning_count = 0;
   std::vector<std::string> warnings; // the first kKeptWarnings since the load

@@ -13,6 +13,7 @@ class UMaterialInstanceDynamic;
 class UMaterialInterface;
 class USkyAtmosphereComponent;
 class USkyLightComponent;
+class UStaticMeshComponent;
 class UTexture2D;
 struct cvc_ue_camera;
 struct cvc_ue_instances;
@@ -44,6 +45,10 @@ struct FAriadneSceneNode
 	bool bVisible = true;
 	bool bHasVertexColors = false;
 	bool bHasInstanceColors = false;
+	/** A lit material's ambient and diffuse, unless it is a physically based one. */
+	bool bPhong = false;
+	float Ambient = 0.0f;
+	float Diffuse = 1.0f;
 	TArray<FString> Tags;
 	/** The buffers its mesh was built from (cvc_ue_mesh::key), and its texture's (cvc_ue_image::key). */
 	uint64 MeshKey = 0;
@@ -111,6 +116,7 @@ private:
 	void UpdateVisibility();
 	void UpdateLines();
 	void SetUpMaterial(FAriadneSceneNode& Node, const cvc_ue_material& Material);
+	void SetLevels(FAriadneSceneNode& Node);
 	void ApplyMesh(FAriadneSceneNode& Node, const cvc_ue_mesh& Mesh);
 	void ApplyInstances(FAriadneSceneNode& Node, const cvc_ue_instances& Instances);
 	void ApplyLines(FAriadneSceneNode& Node, const cvc_ue_lines& Lines, const cvc_ue_material& Material);
@@ -128,6 +134,8 @@ private:
 	UPROPERTY()
 	TObjectPtr<USkyAtmosphereComponent> Sky;
 	UPROPERTY()
+	TObjectPtr<UStaticMeshComponent> Background;
+	UPROPERTY()
 	TObjectPtr<ULineBatchComponent> Lines;
 
 	UPROPERTY()
@@ -140,6 +148,8 @@ private:
 	TObjectPtr<UMaterialInterface> TranslucentMaterial;
 	UPROPERTY()
 	TObjectPtr<UMaterialInterface> UnlitMaterial;
+	UPROPERTY()
+	TObjectPtr<UMaterialInterface> BackgroundMaterial;
 
 	TUniquePtr<FAriadneRuntime> Runtime;
 	TArray<FString> ShowTags, HideTags;
@@ -151,6 +161,9 @@ private:
 	double Aspect = 0.0;
 	bool bParallel = false;
 	double ParallelScale = 1.0;
+	/** What the stage's lights add up to on level ground, as libcvc counts them: out of the sun, in it. */
+	float InShade = 0.0f;
+	float InSun = 0.0f;
 
 	EShotPhase Shot = EShotPhase::None;
 	FString ShotFile;

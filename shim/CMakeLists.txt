@@ -64,12 +64,12 @@ if(CVC_UE_DOCUMENTS_DIR)
   set(_drive --set swarm.lockstep=1 --expect-nodes 10 --expect-instances 60 --expect-moving 30)
   set(_swarm --set swarm.lockstep=1 --expect-nodes 10 --expect-instances 800 --expect-moving 400)
   set(_fleet --expect-nodes 1 --expect-vehicles 240 --expect-ticks 1 --expect-instances 240
-             --expect-moving 120 --expect-mesh land_terrain --expect-mesh rally_0_ball)
-  cvc_ue_document_test(nav_city_drive_offline nav_city_drive --fetch-timeout 0 ${_drive}
+             --expect-moving 120 --expect-textured land_terrain --expect-mesh rally_0_ball)
+  cvc_ue_document_test(nav_city_drive_offline nav_city_drive ${_drive}
                        --expect-triangles 1000)
-  cvc_ue_document_test(nav_city_swarm_offline nav_city_swarm --fetch-timeout 0 ${_swarm}
+  cvc_ue_document_test(nav_city_swarm_offline nav_city_swarm ${_swarm}
                        --expect-triangles 1000)
-  cvc_ue_document_test(nav_fleet_swarm_offline nav_fleet_swarm --fetch-timeout 0 ${_fleet})
+  cvc_ue_document_test(nav_fleet_swarm_offline nav_fleet_swarm ${_fleet})
   cvc_ue_document_test(nav_city_drive nav_city_drive ${_net} ${_drive}
                        --expect-textured city_terrain)
   cvc_ue_document_test(nav_city_swarm nav_city_swarm ${_net} ${_swarm}

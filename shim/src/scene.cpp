@@ -5,16 +5,19 @@
 // libcvc's readers are, so that the host gets buffers it can draw as they are:
 //   - normals for a mesh that has none;
 //   - a dataset's aerial image over its terrain, and the buildings tinted by it (tint: satellite);
-//   - a generated world's models (glb files, by asset), read and turned into its frame;
+//   - a generated world's ground, painted (its grass, dirt, streets and water), and its models
+//     (glb files, by asset), read and turned into its frame;
 //   - a light rig (rig: three_point, ...) as the lights StageLighting places.
 
 #include "runtime.h"
 
+#include <cvc/ariadne/scene_world.h>
 #include <cvc/geometry/geometry.h>
 #include <cvc/geometry/height_field.h>
 #include <cvc/image/image.h>
 #include <cvc/model/model.h>
 #include <cvc/model/model_file_io.h>
+#include <cvc/world/generated_world.h>
 #include <cvc/world/model_assets.h>
 #include <cvc/world/world_geometry.h>
 
@@ -490,6 +493,12 @@ struct Drain final : ari::SceneMirror::visitor {
     return d && d->tint_satellite && !is_terrain(n) && satellite(store_of(*d));
   }
 
+  // A dataset's terrain with its aerial image over it.
+  bool draped(const ari::mirror_node &n) {
+    const DataNode *d = data_node_of(n);
+    return d && !d->live_texture && is_terrain(n) && satellite(store_of(*d));
+  }
+
   // The dataset's image on the item `m` was made from: over the terrain (north up, spanning its
   // extent), and with tint: satellite each other item's vertices coloured by the ground under them
   // over a grey floor (cvcGL's drape_satellite and tint_from_satellite).
@@ -536,6 +545,49 @@ struct Drain final : ari::SceneMirror::visitor {
     }
   }
 
+  // ---- a generated world's ground ----
+
+  bool is_ground(const ari::mirror_node &n) const {
+    const ari::mirror_node *parent = mirror().node(n.parent);
+    return n.type == "generated_world" && n.kind == ari::mirror_kind::mesh && parent &&
+           rt.worlds.count(parent->name) && n.name == parent->name + "_terrain";
+  }
+
+  // The world's painted surface over its terrain, and its water over that where there is some
+  // (cvcGL draws the water as a surface of its own, coloured by the same picture).
+  void paint(const ari::mirror_node &n, Mesh &m) {
+    if (!is_ground(n) || m.uvs.empty())
+      return;
+    const std::string &name = mirror().node(n.parent)->name;
+    ari::SceneWorld *running = rt.art->running_world();
+    const auto world = running ? running->generated_world(name) : nullptr;
+    if (!world)
+      return;
+    const int size = rt.worlds.at(name);
+    const std::size_t texels = std::size_t(size) * size;
+    cvc::world::surface_painter painter(*world, cvc::world::surface_color::material, size);
+    while (!painter.step(0)) {
+    }
+    const std::vector<unsigned char> ground = painter.take(), water = painter.take_water();
+    if (ground.size() != 3 * texels)
+      return;
+    const bool wet = water.size() == 4 * texels;
+    std::vector<unsigned char> rgba(4 * texels);
+    for (int y = 0; y < size; ++y) { // its rows run south to north, a picture's top down
+      const unsigned char *g = ground.data() + std::size_t(3) * size * (size - 1 - y);
+      const unsigned char *w = wet ? water.data() + std::size_t(4) * size * (size - 1 - y) : nullptr;
+      unsigned char *out = rgba.data() + std::size_t(4) * size * y;
+      for (int x = 0; x < size; ++x, g += 3, out += 4) {
+        const int a = w ? w[4 * x + 3] : 0;
+        for (int k = 0; k < 3; ++k)
+          out[k] = static_cast<unsigned char>((g[k] * (255 - a) + (w ? w[4 * x + k] : 0) * a) / 255);
+        out[3] = 255;
+      }
+    }
+    m.texture = picture_of(cvc::image(size, size, cvc::image::pixel_format::RGBA,
+                                      cvc::image::data_type::u8, rgba.data()));
+  }
+
   // ---- what a node draws ----
 
   Mesh read_mesh(const ari::mirror_node &n) {
@@ -546,6 +598,7 @@ struct Drain final : ari::SceneMirror::visitor {
     m.uri = n.mesh.uri;
     m.subpath = n.mesh.subpath;
     drape(n, m);
+    paint(n, m);
     std::error_code ec;
     if (!m.texture && std::filesystem::is_regular_file(n.material.texture, ec))
       m.texture = picture_of(cvc::read_image(*rt.app, n.material.texture));
@@ -637,12 +690,22 @@ struct Drain final : ari::SceneMirror::visitor {
       mat.emissive[k] = mt.emissive[k];
     }
     mat.vertex_colors = mt.vertex_colors || tinted(n) ? 1 : 0;
+    const bool ground = is_ground(n);
+    if (ground || draped(n)) { // its colour is the picture's (cvcGL's style_terrain, setTexture)
+      mat.color[0] = mat.color[1] = mat.color[2] = 1.0f;
+      mat.vertex_colors = 0;
+    }
     mat.opacity = mt.opacity;
     mat.opaque = mt.opaque ? 1 : 0;
     mat.ambient = mt.ambient;
     mat.diffuse = mt.diffuse;
     mat.specular = mt.specular;
     mat.specular_power = mt.specular_power;
+    if (ground) {
+      mat.ambient = 0.4f;
+      mat.diffuse = 0.85f;
+      mat.specular = 0.0f;
+    }
     mat.pbr = mt.pbr ? 1 : 0;
     mat.metallic = mt.metallic;
     mat.roughness = mt.roughness;

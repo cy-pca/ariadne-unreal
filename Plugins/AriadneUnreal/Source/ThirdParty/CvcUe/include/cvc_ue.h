@@ -125,7 +125,8 @@ CVC_UE_API int32_t cvc_ue_set_args(cvc_ue_runtime *rt, int32_t argc, const char 
 CVC_UE_API int32_t cvc_ue_load(cvc_ue_runtime *rt, const char *path);
 
 /* Load every data: entry the document names (a lazy one too) and wait up to `timeout_seconds` for
- * them. Returns how many are ready (>= 0), or an error. */
+ * them, and for its swarms to be built from them; no time passes in the document meanwhile.
+ * Returns how many entries are ready (>= 0), or an error. Without it they turn up as frames run. */
 CVC_UE_API int32_t cvc_ue_fetch_data(cvc_ue_runtime *rt, double timeout_seconds);
 
 /* Run one frame in which `dt_seconds` of wall time pass (a host's frame time): the document's
