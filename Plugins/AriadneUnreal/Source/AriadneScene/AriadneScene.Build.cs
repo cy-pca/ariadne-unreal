@@ -18,6 +18,7 @@ public class AriadneScene : ModuleRules
 			"MeshConversion",       // FMeshDescriptionBuilder
 			"MeshDescription",
 			"StaticMeshDescription",
-			"RenderCore" });
+			"RenderCore",
+			"RHI" });               // the GPU's frame time
 	}
 }

@@ -6,12 +6,17 @@
 #include "Materials/MaterialExpressionAdd.h"
 #include "Materials/MaterialExpressionComponentMask.h"
 #include "Materials/MaterialExpressionConstant3Vector.h"
+#include "Materials/MaterialExpressionDivide.h"
 #include "Materials/MaterialExpressionLinearInterpolate.h"
+#include "Materials/MaterialExpressionMax.h"
 #include "Materials/MaterialExpressionMultiply.h"
 #include "Materials/MaterialExpressionPerInstanceCustomData.h"
+#include "Materials/MaterialExpressionPixelDepth.h"
 #include "Materials/MaterialExpressionPower.h"
+#include "Materials/MaterialExpressionSaturate.h"
 #include "Materials/MaterialExpressionScalarParameter.h"
 #include "Materials/MaterialExpressionScreenPosition.h"
+#include "Materials/MaterialExpressionSubtract.h"
 #include "Materials/MaterialExpressionTextureSampleParameter2D.h"
 #include "Materials/MaterialExpressionVectorParameter.h"
 #include "Materials/MaterialExpressionVertexColor.h"
@@ -128,17 +133,38 @@ UMaterial* MakeMaster()
 		G.Node<UMaterialExpressionPerInstanceCustomData3Vector>();
 	Instance->DataIndex = 0;
 	Instance->ConstDefaultValue = FLinearColor::White;
+	UMaterialExpressionConstant3Vector* White = G.Node<UMaterialExpressionConstant3Vector>();
+	White->Constant = FLinearColor::White;
+	UMaterialExpressionVertexColor* Vertex = G.Node<UMaterialExpressionVertexColor>();
+	UMaterialExpression* VertexLinear = G.ToLinear(Vertex);
+	UMaterialExpression* UseVertex = G.Scalar(TEXT("UseVertexColor"), 0.0f);
 	UMaterialExpression* Own =
-		G.Lerp(G.Vector(TEXT("Color"), FLinearColor(0.6f, 0.6f, 0.6f)),
-			G.ToLinear(G.Node<UMaterialExpressionVertexColor>()), G.Scalar(TEXT("UseVertexColor"), 0.0f));
-	Own = G.Lerp(Own, G.ToLinear(Instance), G.Scalar(TEXT("UseInstanceColor"), 0.0f));
+		G.Lerp(G.Vector(TEXT("Color"), FLinearColor(0.6f, 0.6f, 0.6f)), VertexLinear, UseVertex);
+	// An instance's colour is the paint of the vertices that are tinted (their alpha): their own
+	// colours shade it. A vehicle model may have paint of its own, which is what those near the camera
+	// are in: to PaintFades away, and no more at twice that. 0: none.
+	UMaterialExpression* Fades = G.Scalar(TEXT("PaintFades"), 0.0f);
+	UMaterialExpressionSubtract* Past = G.Node<UMaterialExpressionSubtract>();
+	Past->A.Connect(0, G.Node<UMaterialExpressionPixelDepth>());
+	Past->B.Connect(0, Fades);
+	UMaterialExpressionMax* Over = G.Node<UMaterialExpressionMax>();
+	Over->A.Connect(0, Fades);
+	Over->ConstB = 1e-3f;
+	UMaterialExpressionDivide* Share = G.Node<UMaterialExpressionDivide>();
+	Share->A.Connect(0, Past);
+	Share->B.Connect(0, Over);
+	UMaterialExpressionSaturate* Far = G.Node<UMaterialExpressionSaturate>();
+	Far->Input.Connect(0, Share);
+	UMaterialExpression* Paint = G.Lerp(G.Vector(TEXT("Paint"), FLinearColor::White), G.ToLinear(Instance), Far);
+	UMaterialExpressionMultiply* Tinted = G.Node<UMaterialExpressionMultiply>();
+	Tinted->A.Connect(0, G.Scalar(TEXT("UseInstanceColor"), 0.0f));
+	Tinted->B.Connect(4, Vertex); // its alpha
+	Own = G.Lerp(Own, G.Multiply(Paint, G.Lerp(White, VertexLinear, UseVertex)), Tinted);
 
 	UMaterialExpressionTextureSampleParameter2D* Texture = G.Node<UMaterialExpressionTextureSampleParameter2D>();
 	Texture->ParameterName = TEXT("Texture");
 	Texture->Texture = LoadObject<UTexture2D>(nullptr, TEXT("/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture"));
 	Texture->SamplerType = SAMPLERTYPE_Color;
-	UMaterialExpressionConstant3Vector* White = G.Node<UMaterialExpressionConstant3Vector>();
-	White->Constant = FLinearColor::White;
 	UMaterialExpression* Base = G.Multiply(
 		G.Multiply(Own, G.Lerp(White, Texture, G.Scalar(TEXT("UseTexture"), 0.0f))),
 		G.Scalar(TEXT("Albedo"), 1.0f));
