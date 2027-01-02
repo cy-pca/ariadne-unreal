@@ -125,13 +125,18 @@ CVC_UE_API int32_t cvc_ue_set_args(cvc_ue_runtime *rt, int32_t argc, const char 
 CVC_UE_API int32_t cvc_ue_load(cvc_ue_runtime *rt, const char *path);
 
 /* Load every data: entry the document names (a lazy one too) and wait up to `timeout_seconds` for
- * them, and for its swarms to be built from them; no time passes in the document meanwhile.
+ * them, for its swarms to be built from them and for its vehicles' models; no time passes in the
+ * document meanwhile.
  * Returns how many entries are ready (>= 0), or an error. Without it they turn up as frames run. */
 CVC_UE_API int32_t cvc_ue_fetch_data(cvc_ue_runtime *rt, double timeout_seconds);
 
 /* Run one frame in which `dt_seconds` of wall time pass (a host's frame time): the document's
  * programs, its clock (at the speed the document runs it, unless it is paused), its world, its
- * swarms, and the cameras. 0 is a frame in which no time passes; negative is an error. */
+ * swarms, and the cameras. 0 is a frame in which no time passes; negative is an error.
+ *
+ * A swarm's navigator runs on a thread of its own, in steps that fall where they may among a
+ * host's frames. A tick shows its vehicles between two of them, a step or so behind the newest, so
+ * that they move evenly; cvc_ue_step, and a tick of 0, show them where the newest step has them. */
 CVC_UE_API int32_t cvc_ue_tick(cvc_ue_runtime *rt, double dt_seconds);
 
 /* Run `frames` frames of 1/30 s each, whatever the real time (arigl's snapshots step the same). */
@@ -228,6 +233,9 @@ typedef struct cvc_ue_mesh {
   /* Where it came from, when the document names a file or an asset; "" otherwise. */
   const char *uri;
   const char *subpath;
+  /* [vertex_count] how much of an instance's colour each vertex takes: 1, painted in it (its own
+   * colour then only shades it); 0, its own colour (a tyre, a lamp). Null: 1 for every one. */
+  const float *tints;
 } cvc_ue_mesh;
 
 typedef struct cvc_ue_material {
@@ -268,6 +276,24 @@ typedef struct cvc_ue_look {
   /* LOOK_VEHICLE: where its model is: a package or directory (`uri`, and `subpath` in it) and the
    * files there, in parts (chassis, wheel, rig_file) or in one (path). Any may be "". */
   const char *uri, *subpath, *path, *chassis, *wheel, *rig_file;
+  /* LOOK_VEHICLE: that model in parts, read and fitted to `size`, in the instance's frame. Null
+   * until it is here (then the look comes again, CVC_UE_DIRTY_LOOK) and when it never is: the
+   * network is off, or there is no model. Stand a box `size` big in its place. */
+  const cvc_ue_mesh *chassis_mesh;
+  /* One wheel about its hub, its axle along y, rolling toward +x. Wheel w of an instance (its six
+   * values x, y, z, steer, spin, down) is drawn at
+   *   pose T(x, y, z) Rz(steer) Ry(spin) M,
+   * M being the identity, but for a wheel on the right (y < 0) what wheel_mirror says. */
+  const cvc_ue_mesh *wheel_mesh;
+  int32_t wheel_mirror; /* 0 none; 1 half a turn about +z; 2 mirrored in y */
+  /* Where the wheels go when the instances have none of their own: x, y, z, and 1 when it steers. */
+  uint32_t hub_count;
+  const double *hubs; /* [4 hub_count] */
+  /* The model's own paint (the colour its chassis's tinted vertices stand for). own_paint 1: the
+   * document leaves the model its own colours, and libcvc's renderer then draws the few vehicles
+   * nearest the camera in them and the rest in their instance's; 0: every one in its instance's. */
+  float paint[3];
+  int32_t own_paint;
 } cvc_ue_look;
 
 typedef struct cvc_ue_instances {
@@ -283,6 +309,11 @@ typedef struct cvc_ue_instances {
   const double *wheels; /* [6 count wheels_per] in the instance's frame: x, y, z of the wheel's
                          * centre, steer (rad about +z), spin (rad about its axle, +y), 1 when it
                          * touches the ground */
+  /* Whose wheels those are: 0, libcvc's (the vehicle's plant: Jolt's, a four-wheel model's); 1, the
+   * shim's. libcvc gives a swarm's vehicles no wheels, and never steers those of a fleet on nav's
+   * own bicycle (plant: kinematic), so once the model is here the shim steers and rolls these by
+   * how each vehicle moves: as wheels that do not slip do on the way it goes. */
+  int32_t wheels_derived;
 } cvc_ue_instances;
 
 typedef struct cvc_ue_lines {

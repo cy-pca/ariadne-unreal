@@ -8,6 +8,7 @@
 class FAriadneRuntime;
 class UCameraComponent;
 class UDirectionalLightComponent;
+class UInstancedStaticMeshComponent;
 class ULineBatchComponent;
 class UMaterialInstanceDynamic;
 class UMaterialInterface;
@@ -18,6 +19,7 @@ class UTexture2D;
 struct cvc_ue_camera;
 struct cvc_ue_instances;
 struct cvc_ue_lines;
+struct cvc_ue_look;
 struct cvc_ue_material;
 struct cvc_ue_mesh;
 struct cvc_ue_node;
@@ -32,6 +34,10 @@ struct FAriadneSceneNode
 	/** A group's plain scene component, a mesh's dynamic mesh or an instances node's instanced mesh. */
 	UPROPERTY()
 	TObjectPtr<USceneComponent> Component;
+
+	/** Vehicles that have a model: their wheels, every vehicle's in one. Component has their chassis. */
+	UPROPERTY()
+	TObjectPtr<UInstancedStaticMeshComponent> Wheels;
 
 	UPROPERTY()
 	TObjectPtr<UMaterialInstanceDynamic> Material;
@@ -56,6 +62,19 @@ struct FAriadneSceneNode
 	/** An instances node's look, placed in each instance's frame before its pose. */
 	FTransform LookOffset;
 	TArray<FTransform> Poses;
+	/** The model's own paint, and whether the vehicles near the camera are in it (cvc_ue_look). */
+	FLinearColor Paint = FLinearColor::White;
+	bool bOwnPaint = false;
+	/** Its hubs (x, y, z), for when the document gives no wheels, and its wheel on the right hand side. */
+	TArray<double> Hubs;
+	FTransform RightWheel;
+	TArray<FTransform> WheelPoses;
+	/** As last drawn: where the renderer takes each instance to have moved from. */
+	TArray<FTransform> LastPoses;
+	TArray<FTransform> LastWheelPoses;
+	/** Placed this frame, and so moving until a frame in which it is not. */
+	bool bPlaced = false;
+	bool bMoving = false;
 	/** A lines node's segments in its own frame: pairs of points, and each point's colour. */
 	TArray<FVector> LinePoints;
 	TArray<FLinearColor> LineColors;
@@ -84,6 +103,8 @@ public:
 	/** Run Document (an .ari path or a cvc:// URI) in place of the one before. */
 	bool Open(const FString& Document, const TArray<FString>& Args);
 	void Close();
+	/** Set a key of the document's state, as a widget bound to it would. */
+	void SetState(const FString& Key, const FString& Value);
 
 	/**
 	 * Run the document for Frames frames of 1/30 s from where it is, its data loaded first, then
@@ -91,6 +112,14 @@ public:
 	 * document after the same frames, drawn by Unreal. Quits when done, with bQuit.
 	 */
 	void TakeShot(const FString& File, int32 Frames, bool bQuit);
+
+	/**
+	 * Run the document live for Seconds of wall time, its data loaded and a few seconds past first, and
+	 * log the frame rate: frames a second, and how long frames, the GPU and the document's own part
+	 * took; and how far the vehicles' wheels, as they are drawn, are from rolling where they go.
+	 * Quits when done, with bQuit.
+	 */
+	void Measure(float Seconds, bool bQuit);
 
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
@@ -111,13 +140,17 @@ private:
 
 	void Drain();
 	bool AdvanceShot();
+	void AdvanceMeasure(double DocumentSeconds);
+	void MeasureWheels();
 	void UpdateAspect();
 	void UpdateCamera();
 	void UpdateVisibility();
 	void UpdateLines();
+	void SettleInstances();
 	void SetUpMaterial(FAriadneSceneNode& Node, const cvc_ue_material& Material);
 	void SetLevels(FAriadneSceneNode& Node);
 	void ApplyMesh(FAriadneSceneNode& Node, const cvc_ue_mesh& Mesh);
+	void ApplyLook(FAriadneSceneNode& Node, const cvc_ue_look& Look);
 	void ApplyInstances(FAriadneSceneNode& Node, const cvc_ue_instances& Instances);
 	void ApplyLines(FAriadneSceneNode& Node, const cvc_ue_lines& Lines, const cvc_ue_material& Material);
 	bool HasShownTags(const FAriadneSceneNode& Node) const;
@@ -169,4 +202,13 @@ private:
 	FString ShotFile;
 	int32 ShotWait = 0;
 	bool bShotQuits = false;
+
+	/** What Measure has: wall times (s), and each frame's (ms). */
+	double MeasureFrom = 0.0;
+	double MeasureTo = 0.0;
+	double MeasureLast = 0.0;
+	TArray<float> FrameTimes, GpuTimes, DocumentTimes;
+	TArray<float> RollOff, SteerOff;
+	TMap<uint64, TArray<FTransform>> WheelsBefore;
+	bool bMeasureQuits = false;
 };

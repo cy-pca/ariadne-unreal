@@ -23,6 +23,13 @@
  *     --expect-lights N       fail unless the stage has at least N lights
  *     --expect-mesh NAME      fail unless a mesh node NAME has triangles (repeatable)
  *     --expect-textured NAME  fail unless a mesh node NAME has a texture and UVs (repeatable)
+ *     --live HZ               run the frames as a host does, in real time: HZ ticks a second of
+ *                             1/HZ s each (cvc_ue_tick), in place of cvc_ue_step's
+ *     --expect-models N       fail unless at least N instances have a vehicle's model in parts
+ *     --expect-rolling N      fail unless at least N vehicles drove on wheels that roll and steer as
+ *                             wheels do (see "wheels" below; needs --live, 60 or more)
+ *     --expect-smooth P       fail unless P per cent of the moving vehicles' steps from one frame to
+ *                             the next are within a quarter of the one before (needs --live)
  *     --quiet                 do not echo the runtime's log as it happens
  */
 #include "cvc_ue.h"
@@ -31,8 +38,29 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+static void sleep_seconds(double s) { Sleep((DWORD)(s * 1000.0)); }
+#else
+static void sleep_seconds(double s) {
+  struct timespec t;
+  t.tv_sec = (time_t)s;
+  t.tv_nsec = (long)((s - (double)t.tv_sec) * 1e9);
+  nanosleep(&t, NULL);
+}
+#endif
+
+static double now_seconds(void) {
+  struct timespec t;
+  timespec_get(&t, TIME_UTC);
+  return (double)t.tv_sec + 1e-9 * (double)t.tv_nsec;
+}
 
 static int g_quiet = 0;
+static int g_live = 0; /* the frames are ticks: what moves from one to the next is measured */
 
 static void on_log(void *user, int32_t level, const char *message) {
   (void)user;
@@ -41,6 +69,36 @@ static void on_log(void *user, int32_t level, const char *message) {
   fprintf(stderr, "[%s] %s\n",
           level == CVC_UE_LOG_ERROR ? "error" : level == CVC_UE_LOG_WARNING ? "warn" : "info",
           message);
+}
+
+/* Values measured over many vehicles and frames: what share of them is within `limit`. */
+#define BINS 2000
+typedef struct measure {
+  double limit;
+  long count, within;
+  long bins[BINS + 1]; /* each limit / 100 wide */
+} measure;
+
+static void take(measure *m, double v) {
+  const double at = 100.0 * fabs(v) / m->limit;
+  ++m->count;
+  m->within += fabs(v) <= m->limit;
+  ++m->bins[at < BINS ? (int)at : BINS];
+}
+
+static double quantile(const measure *m, double q) {
+  long seen = 0;
+  int i;
+  for (i = 0; i <= BINS; ++i) {
+    seen += m->bins[i];
+    if (m->count && (double)seen >= q * (double)m->count)
+      return (i + 1) * m->limit / 100.0;
+  }
+  return 0.0;
+}
+
+static double share(const measure *m) {
+  return m->count ? 100.0 * (double)m->within / (double)m->count : 0.0;
 }
 
 /* ---- the scene, as the drain hands it over ---- */
@@ -53,6 +111,13 @@ typedef struct node {
   int textured;
   int moved; /* the instances that moved since the node was added, the most in one frame */
   double *poses;
+  /* A vehicle's: its model, its wheels last frame, and what each vehicle did (see "wheels"). */
+  int model, derived;
+  double radius;
+  uint32_t wheels_per;
+  double *wheels;
+  double *steps;   /* [count] how far each went last frame */
+  double *driven;  /* [count] how far it has gone on wheels that roll right */
 } node;
 
 typedef struct scene {
@@ -62,6 +127,9 @@ typedef struct scene {
   int main_camera;
   cvc_ue_camera camera; /* the main one (its strings are gone) */
   int broken;           /* promises broken: each printed, the first few */
+  measure roll, skid, steer; /* see "wheels" */
+  long even, uneven;         /* vehicles' steps near the one before, and not */
+  long steps, slid;          /* vehicles' steps, and those in which the vehicle itself slid */
 } scene;
 
 static void broken(scene *s, const char *what, const char *name) {
@@ -107,6 +175,13 @@ static void on_stage(void *user, const cvc_ue_stage *stage) {
   }
 }
 
+static void free_node(node *n) {
+  free(n->poses);
+  free(n->wheels);
+  free(n->steps);
+  free(n->driven);
+}
+
 static void on_removed(void *user, uint64_t id, const char *name) {
   scene *s = (scene *)user;
   node *n = find_node(s, id);
@@ -118,7 +193,7 @@ static void on_removed(void *user, uint64_t id, const char *name) {
   for (i = 0; i < s->count; ++i)
     if (s->nodes[i].parent == id)
       broken(s, "removed before its child", name);
-  free(n->poses);
+  free_node(n);
   *n = s->nodes[--s->count];
 }
 
@@ -145,9 +220,102 @@ static void on_mesh(scene *s, node *n, const cvc_ue_mesh *m) {
   n->textured = m->texture.width > 0 && m->texture.height > 0 && m->uvs != NULL;
 }
 
+/* ---- wheels ----
+ *
+ * A wheel that rolls without slipping faces the way its hub goes and turns by how far the hub goes
+ * over its radius. Both ends come from the drain, the hub's way from the vehicle's poses alone: so
+ * from one frame to the next, for each wheel of each vehicle that moved,
+ *   roll   how far its tread ran less how far its hub went the way it faces, per metre;
+ *   skid   how far its hub went across the way it faces, per metre;
+ *   steer  the angle (rad) between the way a steered wheel faces and the way its hub goes.
+ * A vehicle may itself slide (one shoves another): its rear axle then goes sideways, and no wheel
+ * can face the way it goes. Those steps are counted, not measured.
+ */
+static double wrapped(double a) { return remainder(a, 6.283185307179586); }
+
+static void measure_wheels(scene *s, node *n, const cvc_ue_instances *in, uint32_t i) {
+  const double *p = n->poses + 16 * (size_t)i, *q = in->poses + 16 * (size_t)i;
+  const double turn = wrapped(atan2(q[4], q[0]) - atan2(p[4], p[0]));
+  const double facing = atan2(p[4], p[0]) + 0.5 * turn;
+  double went = 0.0, rear = 0.0, rx, ry;
+  int good = 1;
+  uint32_t w;
+  for (w = 0; w < in->wheels_per; ++w)
+    rear = fmin(rear, n->wheels[6 * ((size_t)i * in->wheels_per + w)]);
+  rx = q[3] - p[3] + rear * (q[0] - p[0]);
+  ry = q[7] - p[7] + rear * (q[4] - p[4]);
+  if (hypot(rx, ry) < 0.02)
+    return; /* it stands, or creeps */
+  ++s->steps;
+  if (fabs(ry * cos(facing) - rx * sin(facing)) > 0.05 * hypot(rx, ry)) {
+    ++s->slid;
+    return;
+  }
+  for (w = 0; w < in->wheels_per; ++w) {
+    const double *a = n->wheels + 6 * ((size_t)i * in->wheels_per + w);
+    const double *b = in->wheels + 6 * ((size_t)i * in->wheels_per + w);
+    /* Its hub in the node's frame, before and now. */
+    const double x0 = p[0] * a[0] + p[1] * a[1] + p[3], y0 = p[4] * a[0] + p[5] * a[1] + p[7];
+    const double x1 = q[0] * b[0] + q[1] * b[1] + q[3], y1 = q[4] * b[0] + q[5] * b[1] + q[7];
+    const double way = facing + 0.5 * (a[3] + b[3]);
+    const double dx = x1 - x0, dy = y1 - y0, dist = hypot(dx, dy);
+    const double along = dx * cos(way) + dy * sin(way), across = dy * cos(way) - dx * sin(way);
+    const double slip = n->radius * wrapped(b[4] - a[4] - along / n->radius);
+    if (dist < 0.02)
+      return; /* it stands, or creeps */
+    went += dist / in->wheels_per;
+    take(&s->roll, slip / dist);
+    take(&s->skid, across / dist);
+    if (fabs(a[3]) + fabs(b[3]) > 0.1) {
+      take(&s->steer, atan(across / along));
+      good = good && fabs(atan(across / along)) < s->steer.limit;
+    }
+    good = good && fabs(slip / dist) < s->roll.limit;
+  }
+  if (good)
+    n->driven[i] += went;
+}
+
+static void measure_steps(scene *s, node *n, const cvc_ue_instances *in) {
+  uint32_t i;
+  for (i = 0; i < in->count; ++i) {
+    const double *p = n->poses + 16 * (size_t)i, *q = in->poses + 16 * (size_t)i;
+    const double step = hypot(q[3] - p[3], q[7] - p[7]), last = n->steps[i];
+    n->steps[i] = step;
+    if (step > 5.0 || p[15] == 0.0)
+      continue; /* put there, not driven */
+    if (last > 0.05) {
+      if (fabs(step - last) <= 0.25 * last)
+        ++s->even;
+      else
+        ++s->uneven;
+    }
+    if (in->wheels && n->wheels && n->radius > 0.0)
+      measure_wheels(s, n, in, i);
+  }
+}
+
+static void on_look(scene *s, node *n, const cvc_ue_look *look) {
+  n->model = look->kind == CVC_UE_LOOK_VEHICLE && look->chassis_mesh != NULL;
+  n->radius = look->kind == CVC_UE_LOOK_VEHICLE ? look->size.wheel_radius : 0.0;
+  if (!n->model)
+    return;
+  if (!look->wheel_mesh || !look->hub_count || !look->hubs ||
+      !finite_d(look->hubs, 4 * (size_t)look->hub_count)) {
+    broken(s, "a vehicle's model with no wheels", n->name);
+    return;
+  }
+  on_mesh(s, n, look->chassis_mesh);
+  on_mesh(s, n, look->wheel_mesh);
+  n->triangles = 0; /* (a mesh node's) */
+  if (!look->chassis_mesh->colors || !look->chassis_mesh->tints)
+    broken(s, "a vehicle's model with no paint", n->name);
+}
+
 static void on_instances(scene *s, node *n, const cvc_ue_instances *in, uint32_t what) {
   int moved = 0;
   uint32_t i;
+  const int measured = g_live && n->radius > 0.0;
   if ((what & (CVC_UE_DIRTY_ADDED | CVC_UE_DIRTY_LOOK)) && !in->look)
     broken(s, "instances with a new look and none given", n->name);
   if (in->count && !in->poses) {
@@ -157,12 +325,35 @@ static void on_instances(scene *s, node *n, const cvc_ue_instances *in, uint32_t
   if (!finite_d(in->poses, 16 * (size_t)in->count) ||
       (in->wheels && !finite_d(in->wheels, 6 * (size_t)in->count * in->wheels_per)))
     broken(s, "an instance value that is not finite", n->name);
+  if (in->look)
+    on_look(s, n, in->look);
+  n->derived = in->wheels_derived;
   if (n->poses && n->instances == in->count) {
+    if (measured)
+      measure_steps(s, n, in);
     for (i = 0; i < in->count; ++i)
       moved += memcmp(n->poses + 16 * (size_t)i, in->poses + 16 * (size_t)i, 128) != 0;
   } else {
-    free(n->poses);
+    free_node(n);
+    n->wheels = NULL;
     n->poses = (double *)malloc(128 * ((size_t)in->count + 1));
+    n->steps = (double *)calloc((size_t)in->count + 1, sizeof(double));
+    n->driven = (double *)calloc((size_t)in->count + 1, sizeof(double));
+    if (!n->poses || !n->steps || !n->driven)
+      exit(3);
+  }
+  if (n->wheels_per != in->wheels_per || !in->wheels) {
+    free(n->wheels);
+    n->wheels = NULL;
+  }
+  n->wheels_per = in->wheels_per;
+  if (in->wheels && in->count) {
+    const size_t bytes = 48 * (size_t)in->count * in->wheels_per;
+    if (!n->wheels)
+      n->wheels = (double *)malloc(bytes);
+    if (!n->wheels)
+      exit(3);
+    memcpy(n->wheels, in->wheels, bytes);
   }
   if (n->poses && in->count)
     memcpy(n->poses, in->poses, 128 * (size_t)in->count);
@@ -282,7 +473,8 @@ static int usage(void) {
                   "                     [--expect-triangles N] [--expect-instances N]\n"
                   "                     [--expect-moving N] [--expect-lights N]\n"
                   "                     [--expect-mesh NAME] [--expect-textured NAME]\n"
-                  "                     [--quiet] DOCUMENT [-- ARGS...]\n");
+                  "                     [--live HZ] [--expect-models N] [--expect-rolling N]\n"
+                  "                     [--expect-smooth P] [--quiet] DOCUMENT [-- ARGS...]\n");
   return 2;
 }
 
@@ -296,11 +488,13 @@ int main(int argc, char **argv) {
   int doc_argc = 0;
   const char *const *doc_argv = NULL;
   long expect_triangles = -1, expect_instances = -1, expect_moving = -1, expect_lights = -1;
+  long expect_models = -1, expect_rolling = -1;
+  double live = 0.0, expect_smooth = -1.0, next_frame;
   const char *sets[MAX_NAMES], *meshes[MAX_NAMES], *textured[MAX_NAMES];
   int set_count = 0, mesh_count = 0, textured_count = 0;
   cvc_ue_runtime *rt;
   cvc_ue_report report;
-  scene seen;
+  static scene seen;
   cvc_ue_visitor visitor;
   int64_t drained = 0;
   long frame;
@@ -357,6 +551,18 @@ int main(int argc, char **argv) {
     } else if (v && strcmp(a, "--expect-lights") == 0) {
       expect_lights = strtol(v, NULL, 10);
       ++i;
+    } else if (v && strcmp(a, "--live") == 0) {
+      live = strtod(v, NULL);
+      ++i;
+    } else if (v && strcmp(a, "--expect-models") == 0) {
+      expect_models = strtol(v, NULL, 10);
+      ++i;
+    } else if (v && strcmp(a, "--expect-rolling") == 0) {
+      expect_rolling = strtol(v, NULL, 10);
+      ++i;
+    } else if (v && strcmp(a, "--expect-smooth") == 0) {
+      expect_smooth = strtod(v, NULL);
+      ++i;
     } else if (v && strcmp(a, "--set") == 0 && set_count < MAX_NAMES && strchr(v, '=')) {
       sets[set_count++] = v;
       ++i;
@@ -411,6 +617,10 @@ int main(int argc, char **argv) {
   }
 
   memset(&seen, 0, sizeof(seen));
+  seen.roll.limit = 0.05;
+  seen.skid.limit = 0.05;
+  seen.steer.limit = 0.05;
+  g_live = live > 0.0;
   memset(&visitor, 0, sizeof(visitor));
   visitor.struct_size = sizeof(visitor);
   visitor.user = &seen;
@@ -418,9 +628,15 @@ int main(int argc, char **argv) {
   visitor.removed = on_removed;
   visitor.changed = on_changed;
   visitor.camera = on_camera;
+  next_frame = now_seconds();
   for (frame = 0; frame <= frames && !failed; ++frame) {
     /* Frame 0: the scene as it opened. */
-    if (frame > 0 && cvc_ue_step(rt, 1) != CVC_UE_OK) {
+    if (frame > 0 && live > 0.0) {
+      const double left = (next_frame += 1.0 / live) - now_seconds();
+      if (left > 0.0)
+        sleep_seconds(left);
+    }
+    if (frame > 0 && (live > 0.0 ? cvc_ue_tick(rt, 1.0 / live) : cvc_ue_step(rt, 1)) != CVC_UE_OK) {
       fprintf(stderr, "step: %s\n", cvc_ue_last_error(rt));
       failed = 1;
     }
@@ -478,13 +694,20 @@ int main(int argc, char **argv) {
     }
   }
   {
-    uint64_t triangles = 0, instances = 0, moving = 0;
+    uint64_t triangles = 0, instances = 0, moving = 0, models = 0, rolling = 0;
+    int derived = 0;
     size_t k;
     for (k = 0; k < seen.count; ++k) {
       triangles += seen.nodes[k].triangles;
       instances += seen.nodes[k].instances;
       moving += (uint64_t)seen.nodes[k].moved;
-      free(seen.nodes[k].poses);
+      if (seen.nodes[k].model) {
+        models += seen.nodes[k].instances;
+        derived |= seen.nodes[k].derived;
+      }
+      for (i = 0; seen.nodes[k].driven && i < (int)seen.nodes[k].instances; ++i)
+        rolling += seen.nodes[k].driven[i] > 5.0;
+      free_node(&seen.nodes[k]);
     }
     printf("drain: %lld calls over %ld frames: %zu nodes, %llu triangles, %llu instances (%llu "
            "moved), %d lights\n",
@@ -494,6 +717,29 @@ int main(int argc, char **argv) {
       printf("camera: main at %.1f %.1f %.1f, looking at %.1f %.1f %.1f, %.1f degrees\n",
              seen.camera.eye[0], seen.camera.eye[1], seen.camera.eye[2], seen.camera.focal[0],
              seen.camera.focal[1], seen.camera.focal[2], seen.camera.fov_deg);
+    if (models)
+      printf("vehicles: %llu with a model in parts\n", (unsigned long long)models);
+    if (live > 0.0 && seen.even + seen.uneven)
+      printf("motion: %.1f%% of %ld steps within a quarter of the one before\n",
+             100.0 * (double)seen.even / (double)(seen.even + seen.uneven),
+             seen.even + seen.uneven);
+    if (seen.steps)
+      printf("slides: %.1f%% of %ld steps went sideways at the rear axle (not measured below)\n",
+             100.0 * (double)seen.slid / (double)seen.steps, seen.steps);
+    if (seen.roll.count) {
+      printf("wheels: %s; %llu vehicles drove 5 m or more on wheels that roll and steer right\n",
+             derived ? "the shim's, from the vehicles' ways" : "libcvc's",
+             (unsigned long long)rolling);
+      printf("  roll:  median %.4f, 95%% %.4f m a metre off; %.1f%% of %ld within %.2f\n",
+             quantile(&seen.roll, 0.5), quantile(&seen.roll, 0.95), share(&seen.roll),
+             seen.roll.count, seen.roll.limit);
+      printf("  skid:  median %.4f, 95%% %.4f m a metre; %.1f%% within %.2f\n",
+             quantile(&seen.skid, 0.5), quantile(&seen.skid, 0.95), share(&seen.skid),
+             seen.skid.limit);
+      printf("  steer: median %.4f, 95%% %.4f rad off; %.1f%% of %ld within %.2f\n",
+             quantile(&seen.steer, 0.5), quantile(&seen.steer, 0.95), share(&seen.steer),
+             seen.steer.count, seen.steer.limit);
+    }
 #define EXPECT(what, have, want)                                                                   \
   if ((want) >= 0 && (uint64_t)(have) < (uint64_t)(want)) {                                        \
     fprintf(stderr, "FAIL: %llu %s, expected at least %ld\n", (unsigned long long)(have), (what),  \
@@ -504,6 +750,14 @@ int main(int argc, char **argv) {
     EXPECT("drained instances", instances, expect_instances)
     EXPECT("instances that moved", moving, expect_moving)
     EXPECT("lights", seen.lights, expect_lights)
+    EXPECT("vehicles with a model in parts", models, expect_models)
+    EXPECT("vehicles on wheels that roll right", rolling, expect_rolling)
+    if (expect_smooth >= 0.0 &&
+        100.0 * (double)seen.even < expect_smooth * (double)(seen.even + seen.uneven + !seen.even)) {
+      fprintf(stderr, "FAIL: %ld even steps and %ld uneven, expected %.0f%% even\n", seen.even,
+              seen.uneven, expect_smooth);
+      failed = 1;
+    }
 #undef EXPECT
     if (seen.count != (size_t)report.mirror_nodes) {
       fprintf(stderr, "FAIL: %zu nodes drained, the mirror holds %d\n", seen.count,

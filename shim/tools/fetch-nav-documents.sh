@@ -3,8 +3,8 @@
 #
 #   shim/tools/fetch-nav-documents.sh [REF] [DIR]
 #
-# REF defaults to the libcvc the shim is built against: until 4.0.24 is released, the commit of
-# transfix/libcvc#2128 (the SceneMirror). DIR defaults to AriadneNavCity/Documents (ignored by git:
+# REF defaults to the libcvc the shim is built against: until 4.0.25 is released (tag v4.0.25), the
+# commit of transfix/libcvc#2128 (the SceneMirror). DIR defaults to AriadneNavCity/Documents (ignored by git:
 # the documents are libcvc's, fetched, never committed here).
 set -eu
 ref=${1:-8991f5a63e2529013bd7ad5383553f00aeb1bc08}

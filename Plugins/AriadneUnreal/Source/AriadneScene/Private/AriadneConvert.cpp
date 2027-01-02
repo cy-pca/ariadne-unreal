@@ -123,8 +123,9 @@ UStaticMesh* ToStaticMesh(UObject* Outer, const cvc_ue_mesh& Mesh, UMaterialInte
 		Builder.SetInstanceTangentSpace(Id, Normal, Tangent, 1.0f);
 		Builder.SetInstanceUV(Id, Mesh.uvs ? FVector2D(Mesh.uvs[2 * V], 1.0 - Mesh.uvs[2 * V + 1])
 										   : FVector2D::ZeroVector, 0);
-		const float* C = Mesh.colors ? Mesh.colors + 3 * V : nullptr;
-		Builder.SetInstanceColor(Id, C ? FVector4f(C[0], C[1], C[2], 1.0f) : FVector4f(1.0f, 1.0f, 1.0f, 1.0f));
+		// The build takes linear colours and keeps them as display values: those the document gave.
+		const FLinearColor C = Mesh.colors ? Linear(Mesh.colors + 3 * V) : FLinearColor::White;
+		Builder.SetInstanceColor(Id, FVector4f(C.R, C.G, C.B, Mesh.tints ? Mesh.tints[V] : 1.0f));
 		Instances.Add(Id);
 	}
 	for (uint32 I = 0; I + 2 < Mesh.index_count; I += 3)

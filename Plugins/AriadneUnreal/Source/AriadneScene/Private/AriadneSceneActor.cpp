@@ -1,5 +1,6 @@
 #include "AriadneSceneActor.h"
 
+#include "Algo/Sort.h"
 #include "AriadneConvert.h"
 #include "AriadneCoreModule.h"
 #include "AriadneRuntime.h"
@@ -12,6 +13,7 @@
 #include "Components/SkyLightComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "DynamicMesh/DynamicMesh3.h"
+#include "DynamicRHI.h"
 #include "Engine/GameViewportClient.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/Texture2D.h"
@@ -51,6 +53,9 @@ TAutoConsoleVariable<int32> CVarBackground(TEXT("ariadne.background"), 1,
 constexpr int32 SettleFrames = 120;
 // The longest frame the document is told of: past it (a hitch, a load) time is let go.
 constexpr double LongestFrame = 0.25;
+// A vehicle model with paint of its own is drawn in it up to here, and from twice as far in its
+// instance's colour, which tells a convoy from another (cm).
+constexpr float PaintFades = 6000.0f;
 
 UMaterialInterface* LoadMaterial(const TCHAR* Name)
 {
@@ -62,6 +67,53 @@ UMaterialInterface* LoadMaterial(const TCHAR* Name)
 			TEXT("%s is missing: the scene is drawn in the engine's default material"), *Path);
 	}
 	return Material;
+}
+
+UPrimitiveComponent* SetUpPrimitive(USceneComponent* Component)
+{
+	UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Component);
+	if (Primitive)
+	{
+		Primitive->SetCollisionEnabled(ECollisionEnabled::NoCollision);
+		Primitive->SetGenerateOverlapEvents(false);
+		Primitive->SetCanEverAffectNavigation(false);
+		// Otherwise nothing beyond the sun's shadow distance (400 m) casts one, and a document's
+		// camera may look at all of its city from further away.
+		Primitive->bCastFarShadow = true;
+	}
+	if (UInstancedStaticMeshComponent* Instanced = Cast<UInstancedStaticMeshComponent>(Component))
+	{
+		Instanced->SetNumCustomDataFloats(3);
+	}
+	return Primitive;
+}
+
+// Put `To`'s instances at `Poses`, each in its colour (3 display values an instance, or none). They
+// are moved where they are, not built again, and the renderer is told where each one was.
+void Place(UInstancedStaticMeshComponent* To, const TArray<FTransform>& Poses, TArray<FTransform>& Last,
+	TConstArrayView<float> Colors)
+{
+	const int32 Count = Poses.Num();
+	if (To->GetInstanceCount() != Count)
+	{
+		To->ClearInstances();
+		To->AddInstances(Poses, false);
+		// Adding them leaves out where each one was: turned on again, that is taken from where it is.
+		To->SetHasPerInstancePrevTransforms(false);
+		To->SetHasPerInstancePrevTransforms(true);
+		Last = Poses;
+	}
+	if (Count == 0)
+	{
+		return;
+	}
+	To->BatchUpdateInstancesTransforms(0, Poses, Last, false, false, false);
+	Last = Poses;
+	if (Colors.Num() == 3 * Count && FMemory::Memcmp(To->PerInstanceSMCustomData.GetData(), Colors.GetData(),
+										 Colors.Num() * sizeof(float)) != 0)
+	{
+		To->SetCustomData(0, Count - 1, Colors, false);
+	}
 }
 
 cvc_ue_visitor MakeVisitor(AAriadneSceneActor* Actor)
@@ -238,6 +290,7 @@ void AAriadneSceneActor::Tick(float DeltaSeconds)
 	{
 		return;
 	}
+	const double Began = FPlatformTime::Seconds();
 	if (Runtime->Shim().tick(Runtime->Get(), FMath::Clamp<double>(DeltaSeconds, 0.0, LongestFrame)) != CVC_UE_OK)
 	{
 		UE_LOG(LogAriadne, Error, TEXT("ariadne: %s; the document is closed"), *Runtime->LastError());
@@ -245,6 +298,16 @@ void AAriadneSceneActor::Tick(float DeltaSeconds)
 		return;
 	}
 	Drain();
+	AdvanceMeasure(FPlatformTime::Seconds() - Began);
+}
+
+void AAriadneSceneActor::SetState(const FString& Key, const FString& Value)
+{
+	if (!Runtime || Runtime->Shim().state_set(Runtime->Get(), TCHAR_TO_UTF8(*Key), TCHAR_TO_UTF8(*Value)) != CVC_UE_OK)
+	{
+		UE_LOG(LogAriadne, Error, TEXT("ariadne.set: %s"),
+			Runtime ? *Runtime->LastError() : TEXT("no document is open"));
+	}
 }
 
 void AAriadneSceneActor::Drain()
@@ -261,6 +324,126 @@ void AAriadneSceneActor::Drain()
 	if (bLinesChanged)
 	{
 		UpdateLines();
+	}
+	SettleInstances();
+}
+
+// ---- the frame rate ------------------------------------------------------------------------------
+
+void AAriadneSceneActor::Measure(float Seconds, bool bQuit)
+{
+	if (!Runtime)
+	{
+		UE_LOG(LogAriadne, Error, TEXT("ariadne.measure: no document is open"));
+		return;
+	}
+	const float Timeout = FAriadneRuntime::FetchTimeout();
+	if (Timeout > 0.0f && Runtime->Shim().fetch_data(Runtime->Get(), Timeout) < 0)
+	{
+		UE_LOG(LogAriadne, Warning, TEXT("ariadne.measure: %s"), *Runtime->LastError());
+	}
+	constexpr double WarmUp = 10.0;
+	MeasureFrom = FPlatformTime::Seconds() + WarmUp;
+	MeasureTo = MeasureFrom + FMath::Max(1.0f, Seconds);
+	MeasureLast = 0.0;
+	bMeasureQuits = bQuit;
+	FrameTimes.Reset();
+	GpuTimes.Reset();
+	DocumentTimes.Reset();
+	RollOff.Reset();
+	SteerOff.Reset();
+	WheelsBefore.Reset();
+}
+
+// Each wheel as its component has it, from the last frame to this one: a wheel that rolls turns
+// about its axle, its top going the way its hub goes, by how far that is over its radius, and its
+// axle is square to that way.
+void AAriadneSceneActor::MeasureWheels()
+{
+	for (const TPair<uint64, FAriadneSceneNode>& Pair : Nodes)
+	{
+		const UInstancedStaticMeshComponent* Wheels = Pair.Value.Wheels;
+		const UStaticMesh* Mesh = Wheels ? Wheels->GetStaticMesh() : nullptr;
+		if (!Mesh)
+		{
+			continue;
+		}
+		const double Radius = Mesh->GetBoundingBox().GetExtent().Z;
+		const int32 Count = Wheels->GetInstanceCount();
+		TArray<FTransform>& Before = WheelsBefore.FindOrAdd(Pair.Key);
+		const bool bFirst = Before.Num() != Count;
+		Before.SetNum(Count);
+		for (int32 I = 0; I < Count; ++I)
+		{
+			FTransform Now;
+			Wheels->GetInstanceTransform(I, Now, true);
+			const FTransform Was = Before[I];
+			Before[I] = Now;
+			const FVector Way = Now.GetLocation() - Was.GetLocation();
+			const double Far = Way.Size();
+			if (bFirst || Far < 5.0 || Far > 500.0)
+			{
+				continue; // it stands, or was put there
+			}
+			const FVector Axle = (Was.GetUnitAxis(EAxis::Y) + Now.GetUnitAxis(EAxis::Y)).GetSafeNormal();
+			const FVector Ahead = (Axle ^ FVector::UpVector).GetSafeNormal(); // a turn about Axle takes up to here
+			const FQuat Turn = Now.GetRotation() * Was.GetRotation().Inverse();
+			const double Turned = 2.0 * FMath::Atan2(FVector(Turn.X, Turn.Y, Turn.Z) | Was.GetUnitAxis(EAxis::Y), Turn.W);
+			const double Along = Way | Ahead;
+			RollOff.Add(float(FMath::Abs(FMath::UnwindRadians(Turned - Along / Radius)) * Radius / Far));
+			SteerOff.Add(float(FMath::Acos(FMath::Min(1.0, FMath::Abs(Along) / Way.Size2D()))));
+		}
+	}
+}
+
+void AAriadneSceneActor::AdvanceMeasure(double DocumentSeconds)
+{
+	const double Now = FPlatformTime::Seconds();
+	if (MeasureTo <= 0.0 || Now < MeasureFrom)
+	{
+		return;
+	}
+	if (MeasureLast > 0.0)
+	{
+		FrameTimes.Add(float(1000.0 * (Now - MeasureLast)));
+		GpuTimes.Add(FPlatformTime::ToMilliseconds(RHIGetGPUFrameCycles()));
+		DocumentTimes.Add(float(1000.0 * DocumentSeconds));
+	}
+	MeasureWheels();
+	MeasureLast = Now;
+	if (Now < MeasureTo)
+	{
+		return;
+	}
+	MeasureTo = 0.0;
+	const auto Say = [](TArray<float>& Times) {
+		Algo::Sort(Times);
+		const int32 Last = Times.Num() - 1;
+		return Last < 0 ? FString(TEXT("-"))
+						: FString::Printf(TEXT("%.2f / %.2f / %.2f"), Times[Last / 2], Times[int32(0.95f * Last)], Times[Last]);
+	};
+	double Total = 0.0;
+	for (const float Time : FrameTimes)
+	{
+		Total += Time;
+	}
+	const int32 Frames = FrameTimes.Num();
+	UE_LOG(LogAriadne, Display,
+		TEXT("ariadne.measure: %.1f frames a second (%d frames); ms, median / 95%% / most: frame %s, GPU %s, document %s"),
+		Total > 0.0 ? 1000.0 * Frames / Total : 0.0, Frames, *Say(FrameTimes), *Say(GpuTimes), *Say(DocumentTimes));
+	if (!RollOff.IsEmpty())
+	{
+		const int32 Steps = RollOff.Num();
+		Algo::Sort(RollOff);
+		Algo::Sort(SteerOff);
+		UE_LOG(LogAriadne, Display,
+			TEXT("ariadne.measure: wheels as drawn, %d steps, median / 90%%: roll %.4f / %.4f m a metre off, steer %.4f / %.4f rad off"),
+			Steps, RollOff[Steps / 2], RollOff[int32(0.9 * Steps)], SteerOff[Steps / 2], SteerOff[int32(0.9 * Steps)]);
+	}
+	WheelsBefore.Reset();
+	if (bMeasureQuits)
+	{
+		FPlatformMisc::RequestExitWithStatus(false, 0);
 	}
 }
 
@@ -501,6 +684,10 @@ void AAriadneSceneActor::ApplyRemoved(uint64 Id)
 		{
 			Node.Component->DestroyComponent();
 		}
+		if (Node.Wheels)
+		{
+			Node.Wheels->DestroyComponent();
+		}
 		bLinesChanged |= Node.Kind == CVC_UE_NODE_LINES;
 	}
 }
@@ -522,23 +709,11 @@ void AAriadneSceneActor::ApplyChanged(const cvc_ue_node& From, uint32 What)
 		USceneComponent* Component = NewObject<USceneComponent>(this, Class, NAME_None, RF_Transient);
 		Component->SetMobility(EComponentMobility::Movable);
 		Component->SetupAttachment(Parent ? Parent->Component.Get() : SceneRoot.Get());
-		if (UPrimitiveComponent* Primitive = Cast<UPrimitiveComponent>(Component))
-		{
-			Primitive->SetCollisionEnabled(ECollisionEnabled::NoCollision);
-			Primitive->SetGenerateOverlapEvents(false);
-			Primitive->SetCanEverAffectNavigation(false);
-			// Otherwise nothing beyond the sun's shadow distance (400 m) casts one, and a document's
-			// camera may look at all of its city from further away.
-			Primitive->bCastFarShadow = true;
-		}
+		SetUpPrimitive(Component);
 		if (UDynamicMeshComponent* Mesh = Cast<UDynamicMeshComponent>(Component))
 		{
 			Mesh->SetTangentsType(EDynamicMeshComponentTangentsMode::NoTangents);
 			Mesh->SetMeshDrawPath(EDynamicMeshDrawPath::StaticDraw);
-		}
-		if (UInstancedStaticMeshComponent* Instanced = Cast<UInstancedStaticMeshComponent>(Component))
-		{
-			Instanced->SetNumCustomDataFloats(3);
 		}
 		Component->SetRelativeTransform(Ariadne::Transform(From.local));
 		Component->RegisterComponent();
@@ -571,6 +746,7 @@ void AAriadneSceneActor::ApplyChanged(const cvc_ue_node& From, uint32 What)
 	}
 	const bool bHadColors = Node->bHasVertexColors || Node->bHasInstanceColors;
 	const uint64 HadTexture = Node->TextureKey;
+	const UInstancedStaticMeshComponent* HadWheels = Node->Wheels;
 	if (From.mesh)
 	{
 		ApplyMesh(*Node, *From.mesh);
@@ -585,7 +761,7 @@ void AAriadneSceneActor::ApplyChanged(const cvc_ue_node& From, uint32 What)
 	}
 	// Points are a map's markers (tagged for the minimap): they come with the document's UI.
 	if ((What & (CVC_UE_DIRTY_ADDED | CVC_UE_DIRTY_MATERIAL)) || Node->TextureKey != HadTexture ||
-		(Node->bHasVertexColors || Node->bHasInstanceColors) != bHadColors)
+		Node->Wheels != HadWheels || (Node->bHasVertexColors || Node->bHasInstanceColors) != bHadColors)
 	{
 		SetUpMaterial(*Node, *From.material);
 	}
@@ -611,8 +787,10 @@ void AAriadneSceneActor::SetUpMaterial(FAriadneSceneNode& Node, const cvc_ue_mat
 		// A Phong highlight's power n is a Blinn-Phong lobe as wide as GGX at alpha = sqrt(2 / (n + 2)).
 		const float Alpha = FMath::Sqrt(2.0f / (FMath::Max(From.specular_power, 0.0f) + 2.0f));
 		To->SetVectorParameterValue(TEXT("Color"), Ariadne::Linear(From.color));
-		To->SetScalarParameterValue(TEXT("UseVertexColor"), From.vertex_colors && Node.bHasVertexColors ? 1.0f : 0.0f);
+		To->SetScalarParameterValue(TEXT("UseVertexColor"), (From.vertex_colors || Node.Wheels) && Node.bHasVertexColors ? 1.0f : 0.0f);
 		To->SetScalarParameterValue(TEXT("UseInstanceColor"), Node.bHasInstanceColors ? 1.0f : 0.0f);
+		To->SetVectorParameterValue(TEXT("Paint"), Node.Paint);
+		To->SetScalarParameterValue(TEXT("PaintFades"), Node.Wheels && Node.bOwnPaint ? PaintFades : 0.0f);
 		To->SetScalarParameterValue(TEXT("UseTexture"), Node.Texture ? 1.0f : 0.0f);
 		if (Node.Texture)
 		{
@@ -635,6 +813,11 @@ void AAriadneSceneActor::SetUpMaterial(FAriadneSceneNode& Node, const cvc_ue_mat
 	Node.Diffuse = From.diffuse;
 	SetLevels(Node);
 	Primitive->SetCastShadow(From.casts_shadow && From.lit && !bTranslucent);
+	if (Node.Wheels)
+	{
+		Node.Wheels->SetMaterial(0, Node.Material);
+		Node.Wheels->SetCastShadow(Primitive->CastShadow);
+	}
 }
 
 void AAriadneSceneActor::SetLevels(FAriadneSceneNode& Node)
@@ -676,59 +859,152 @@ void AAriadneSceneActor::ApplyMesh(FAriadneSceneNode& Node, const cvc_ue_mesh& F
 	CastChecked<UDynamicMeshComponent>(Node.Component)->SetMesh(MoveTemp(Mesh));
 }
 
+void AAriadneSceneActor::ApplyLook(FAriadneSceneNode& Node, const cvc_ue_look& Look)
+{
+	UStaticMesh* Mesh = nullptr;
+	UStaticMesh* Wheel = nullptr;
+	Node.LookOffset = FTransform::Identity;
+	if (Look.kind == CVC_UE_LOOK_MESH && Look.mesh)
+	{
+		Mesh = Ariadne::ToStaticMesh(this, *Look.mesh, OpaqueMaterial);
+		Node.bHasVertexColors = Look.mesh->colors != nullptr;
+		Node.Texture = Ariadne::ToTexture(this, Look.mesh->texture);
+		Node.TextureKey = Look.mesh->texture.key;
+	}
+	else if (Look.kind == CVC_UE_LOOK_VEHICLE && Look.chassis_mesh && Look.wheel_mesh)
+	{
+		Mesh = Ariadne::ToStaticMesh(this, *Look.chassis_mesh, OpaqueMaterial);
+		Wheel = Ariadne::ToStaticMesh(this, *Look.wheel_mesh, OpaqueMaterial);
+		Node.bHasVertexColors = true;
+		Node.Texture = nullptr;
+		Node.TextureKey = 0;
+		Node.Paint = Ariadne::Linear(Look.paint);
+		Node.bOwnPaint = Look.own_paint != 0;
+		Node.Hubs.Reset();
+		for (uint32 I = 0; I < Look.hub_count; ++I)
+		{
+			Node.Hubs.Append(Look.hubs + 4 * I, 3);
+		}
+		// The one wheel there is, on the other side of its vehicle.
+		Node.RightWheel = Look.wheel_mirror == 1 ? FTransform(FQuat(FVector::ZAxisVector, UE_DOUBLE_PI))
+			: Look.wheel_mirror == 2			 ? FTransform(FQuat::Identity, FVector::ZeroVector, FVector(1.0, -1.0, 1.0))
+												 : FTransform::Identity;
+	}
+	else if (Look.kind == CVC_UE_LOOK_VEHICLE)
+	{
+		// No model (the network is off, or it is still to come): a box the vehicle's size, from the
+		// ground its wheels stand on.
+		const cvc_ue_vehicle_size& Size = Look.size;
+		const double Height = Size.wheel_radius + Size.height;
+		Mesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")); // a 1 m cube
+		Node.bHasVertexColors = false;
+		Node.LookOffset = FTransform(FQuat::Identity,
+			FVector(0.0, 0.0, Size.base_z + 0.5 * Height) * Ariadne::UnitsPerMetre,
+			FVector(Size.length, Size.width, Height));
+	}
+	CastChecked<UInstancedStaticMeshComponent>(Node.Component)->SetStaticMesh(Mesh);
+
+	if (Wheel && !Node.Wheels)
+	{
+		Node.Wheels = NewObject<UInstancedStaticMeshComponent>(this, NAME_None, RF_Transient);
+		Node.Wheels->SetMobility(EComponentMobility::Movable);
+		Node.Wheels->SetupAttachment(Node.Component);
+		SetUpPrimitive(Node.Wheels);
+		Node.Wheels->RegisterComponent();
+		bVisibilityChanged = true;
+	}
+	else if (!Wheel && Node.Wheels)
+	{
+		Node.Wheels->DestroyComponent();
+		Node.Wheels = nullptr;
+	}
+	if (Wheel)
+	{
+		Node.Wheels->SetStaticMesh(Wheel);
+	}
+}
+
 void AAriadneSceneActor::ApplyInstances(FAriadneSceneNode& Node, const cvc_ue_instances& From)
 {
-	UInstancedStaticMeshComponent* To = CastChecked<UInstancedStaticMeshComponent>(Node.Component);
 	if (From.look)
 	{
-		const cvc_ue_look& Look = *From.look;
-		UStaticMesh* Mesh = nullptr;
-		Node.LookOffset = FTransform::Identity;
-		if (Look.kind == CVC_UE_LOOK_MESH && Look.mesh)
-		{
-			Mesh = Ariadne::ToStaticMesh(this, *Look.mesh, OpaqueMaterial);
-			Node.bHasVertexColors = Look.mesh->colors != nullptr;
-			Node.Texture = Ariadne::ToTexture(this, Look.mesh->texture);
-			Node.TextureKey = Look.mesh->texture.key;
-		}
-		else if (Look.kind == CVC_UE_LOOK_VEHICLE)
-		{
-			// A box the vehicle's size, from the ground its wheels stand on (its model comes later).
-			const cvc_ue_vehicle_size& Size = Look.size;
-			const double Height = Size.wheel_radius + Size.height;
-			Mesh = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube")); // a 1 m cube
-			Node.LookOffset = FTransform(FQuat::Identity,
-				FVector(0.0, 0.0, Size.base_z + 0.5 * Height) * Ariadne::UnitsPerMetre,
-				FVector(Size.length, Size.width, Height));
-		}
-		To->SetStaticMesh(Mesh);
+		ApplyLook(Node, *From.look);
 	}
 
+	Node.bPlaced = true;
 	const int32 Count = int32(From.count);
-	TArray<FTransform>& Poses = Node.Poses;
-	Poses.SetNum(Count, EAllowShrinking::No);
+	Node.Poses.SetNum(Count, EAllowShrinking::No);
 	for (int32 I = 0; I < Count; ++I)
 	{
-		Poses[I] = Node.LookOffset * Ariadne::Transform(From.poses + 16 * I);
+		Node.Poses[I] = Node.LookOffset * Ariadne::Transform(From.poses + 16 * I);
 		if (From.hidden && From.hidden[I])
 		{
-			Poses[I].SetScale3D(FVector::ZeroVector);
+			Node.Poses[I].SetScale3D(FVector::ZeroVector);
 		}
 	}
-	const bool bRecounted = To->GetInstanceCount() != Count;
-	if (bRecounted)
+	// A model takes a colour from each instance: its own paint, where the document gives none.
+	TArray<float> Painted;
+	TConstArrayView<float> Colors(From.colors, From.colors ? 3 * Count : 0);
+	if (!From.colors && Node.Wheels)
 	{
-		To->ClearInstances();
-		To->AddInstances(Poses, false);
+		const FColor Paint = Node.Paint.ToFColorSRGB();
+		for (int32 I = 0; I < Count; ++I)
+		{
+			Painted.Append({Paint.R / 255.0f, Paint.G / 255.0f, Paint.B / 255.0f});
+		}
+		Colors = Painted;
 	}
-	else if (Count > 0)
+	Node.bHasInstanceColors = !Colors.IsEmpty();
+	Place(CastChecked<UInstancedStaticMeshComponent>(Node.Component), Node.Poses, Node.LastPoses, Colors);
+	if (!Node.Wheels)
 	{
-		To->BatchUpdateInstancesTransforms(0, Poses, false, true, false);
+		return;
 	}
-	Node.bHasInstanceColors = From.colors != nullptr;
-	if (From.colors && Count > 0)
+
+	// Each wheel on its hub, turned about its axle and then steered, in its vehicle's frame. (The
+	// mirrored y turns a steering angle over, and leaves one about the axle as it is.)
+	const int32 Per = From.wheels ? int32(From.wheels_per) : Node.Hubs.Num() / 3;
+	Node.WheelPoses.SetNum(Count * Per, EAllowShrinking::No);
+	TArray<float> WheelColors;
+	WheelColors.Reserve(3 * Count * Per);
+	for (int32 I = 0; I < Count; ++I)
 	{
-		To->SetCustomData(0, Count - 1, TConstArrayView<float>(From.colors, 3 * Count), true);
+		for (int32 W = 0; W < Per; ++W)
+		{
+			const double* Wheel = From.wheels ? From.wheels + 6 * (I * Per + W) : Node.Hubs.GetData() + 3 * W;
+			FTransform At = Wheel[1] < 0.0 ? Node.RightWheel : FTransform::Identity;
+			if (From.wheels)
+			{
+				At *= FTransform(FQuat(FVector::ZAxisVector, -Wheel[3]) * FQuat(FVector::YAxisVector, Wheel[4]));
+			}
+			At.AddToTranslation(Ariadne::Position(Wheel));
+			Node.WheelPoses[I * Per + W] = At * Node.Poses[I];
+			if (!Colors.IsEmpty())
+			{
+				WheelColors.Append(Colors.GetData() + 3 * I, 3);
+			}
+		}
+	}
+	Place(Node.Wheels, Node.WheelPoses, Node.LastWheelPoses, WheelColors);
+}
+
+// What was placed in the last frame and not in this one (the document is paused, say) stands still:
+// without this the renderer would take it to be moving on as it last did, and smear it.
+void AAriadneSceneActor::SettleInstances()
+{
+	for (TPair<uint64, FAriadneSceneNode>& Pair : Nodes)
+	{
+		FAriadneSceneNode& Node = Pair.Value;
+		if (Node.bMoving && !Node.bPlaced)
+		{
+			Place(CastChecked<UInstancedStaticMeshComponent>(Node.Component), Node.Poses, Node.LastPoses, {});
+			if (Node.Wheels)
+			{
+				Place(Node.Wheels, Node.WheelPoses, Node.LastWheelPoses, {});
+			}
+		}
+		Node.bMoving = Node.bPlaced;
+		Node.bPlaced = false;
 	}
 }
 
@@ -778,6 +1054,10 @@ void AAriadneSceneActor::UpdateVisibility()
 			bShown = At->bVisible && HasShownTags(*At);
 		}
 		Node.Value.Component->SetVisibility(bShown);
+		if (Node.Value.Wheels)
+		{
+			Node.Value.Wheels->SetVisibility(bShown);
+		}
 	}
 }
 

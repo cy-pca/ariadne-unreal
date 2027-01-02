@@ -39,7 +39,10 @@ FLinearColor Linear(const float* Display);
 /** `Mesh` for a UDynamicMeshComponent: its vertex colours stay display values, as the materials read them. */
 void ToDynamicMesh(const cvc_ue_mesh& Mesh, UE::Geometry::FDynamicMesh3& Out);
 
-/** `Mesh` as a transient static mesh, for instances to share. Null when it has no triangles. */
+/**
+ * `Mesh` as a transient static mesh, for instances to share. Its vertex colours stay display values,
+ * with each vertex's tint as their alpha. Null when it has no triangles.
+ */
 UStaticMesh* ToStaticMesh(UObject* Outer, const cvc_ue_mesh& Mesh, UMaterialInterface* Material);
 
 /** `Image` as a transient sRGB texture with its mips. Null when it is empty. */

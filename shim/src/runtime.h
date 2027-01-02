@@ -3,6 +3,9 @@
 
 #include "cvc_ue.h"
 
+#include "motion.h"
+#include "vehicles.h"
+
 #include <cvc/ariadne/app_runtime.h>
 #include <cvc/ariadne/bind.h>
 #include <cvc/ariadne/data.h>
@@ -63,7 +66,12 @@ struct cvc_ue_runtime {
   SceneSummary scene;
   std::map<std::string, DataNode> data_nodes; // by scene node id
   std::map<std::string, int> worlds;          // each generated_world node: its ground texture's size
-  std::vector<std::string> swarms;            // each nav_swarm node's state keys (SceneSwarm)
+  std::vector<shim::Swarm> swarms;            // each nav_swarm node
+  shim::VehicleModels vehicles{*this};
+  shim::Motion *motion = nullptr;  // the scene's (its mirror adapter's), while it has one
+  std::uint64_t last_mesh_key = 0; // cvc_ue_mesh::key, never used again
+  bool net = false;                // cvc_ue_enable_net
+  bool live = false;               // the frame is a tick in which time passes (Motion)
   std::shared_ptr<void> drain_state;          // what cvc_ue_drain keeps between frames (scene.cpp)
   std::size_t warning_count = 0;
   std::vector<std::string> warnings; // the first kKeptWarnings since the load
@@ -93,8 +101,10 @@ struct cvc_ue_runtime {
       return std::string();
     return cvc::state::instance(*app)(key).value();
   }
-  // One frame of the document in which `dt` seconds of wall time pass.
-  void frame(double dt) {
+  // One frame of the document in which `dt` seconds of wall time pass: as it is seen live (a swarm
+  // between its steps), or as it is then.
+  void frame(double dt, bool seen_live = false) {
+    live = seen_live;
     scene_adapter->set_fixed_dt(dt);
     art->drain();
   }

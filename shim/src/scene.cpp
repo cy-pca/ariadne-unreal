@@ -7,7 +7,9 @@
 //   - a dataset's aerial image over its terrain, and the buildings tinted by it (tint: satellite);
 //   - a generated world's ground, painted (its grass, dirt, streets and water), and its models
 //     (glb files, by asset), read and turned into its frame;
-//   - a light rig (rig: three_point, ...) as the lights StageLighting places.
+//   - a light rig (rig: three_point, ...) as the lights StageLighting places;
+//   - a vehicle's model in parts, fitted to it (vehicles.h), and a swarm's vehicles moved evenly
+//     and their wheels turned (motion.h).
 
 #include "runtime.h"
 
@@ -33,6 +35,14 @@ namespace {
 namespace ari = cvc::ariadne;
 namespace dirty = cvc::ariadne::mirror_dirty;
 
+using shim::Mesh;
+using shim::mesh_of;
+using shim::Picture;
+using shim::picture_of;
+using shim::sized;
+using shim::unit;
+using shim::vec3;
+
 constexpr double kDeg = 3.14159265358979323846 / 180.0;
 
 static_assert(int(ari::mirror_kind::group) == CVC_UE_NODE_GROUP &&
@@ -51,153 +61,6 @@ static_assert(int(dirty::added) == CVC_UE_DIRTY_ADDED &&
               int(dirty::lines) == CVC_UE_DIRTY_LINES &&
               int(dirty::points) == CVC_UE_DIRTY_POINTS && int(dirty::tags) == CVC_UE_DIRTY_TAGS);
 static_assert(int(ari::camera_mode::Orbit) == 0 && int(ari::camera_mode::Slice) == 4);
-
-template <class T> T sized() {
-  T t{};
-  t.struct_size = static_cast<uint32_t>(sizeof(T));
-  return t;
-}
-
-// ---- pictures ----------------------------------------------------------------------------------
-
-struct Picture {
-  cvc::image rgba; // RGBA8, row 0 the top
-  std::uint64_t key = 0;
-  explicit operator bool() const { return key != 0; }
-  cvc_ue_image view() const {
-    cvc_ue_image v = sized<cvc_ue_image>();
-    if (key) {
-      v.width = rgba.width();
-      v.height = rgba.height();
-      v.key = key;
-      v.rgba = rgba.data();
-    }
-    return v;
-  }
-};
-
-std::uint64_t picture_key(const unsigned char *p, std::size_t n, int w, int h) {
-  std::uint64_t k = 1469598103934665603ull; // FNV-1a, a word at a time
-  const auto mix = [&k](std::uint64_t v) {
-    k = (k ^ v) * 1099511628211ull;
-    k ^= k >> 29;
-  };
-  mix(static_cast<std::uint64_t>(w));
-  mix(static_cast<std::uint64_t>(h));
-  std::size_t i = 0;
-  for (; i + 8 <= n; i += 8) {
-    std::uint64_t v;
-    std::memcpy(&v, p + i, 8);
-    mix(v);
-  }
-  for (; i < n; ++i)
-    mix(p[i]);
-  return k ? k : 1;
-}
-
-Picture picture_of(const cvc::image &img) {
-  Picture p;
-  if (img.empty())
-    return p;
-  p.rgba = img.converted(cvc::image::pixel_format::RGBA, cvc::image::data_type::u8);
-  if (p.rgba.empty())
-    return p;
-  const cvc::image &c = p.rgba;
-  p.key = picture_key(c.data(), c.size_bytes(), c.width(), c.height());
-  return p;
-}
-
-// ---- meshes ------------------------------------------------------------------------------------
-
-struct Mesh {
-  std::uint64_t key = 0;
-  std::vector<float> positions, normals, colors, uvs;
-  std::vector<std::uint32_t> indices;
-  Picture texture;
-  std::string uri, subpath;
-  cvc_ue_mesh view() const {
-    cvc_ue_mesh v = sized<cvc_ue_mesh>();
-    v.key = key;
-    v.vertex_count = static_cast<uint32_t>(positions.size() / 3);
-    v.index_count = static_cast<uint32_t>(indices.size());
-    v.positions = positions.data();
-    v.normals = normals.data();
-    v.colors = colors.empty() ? nullptr : colors.data();
-    v.uvs = uvs.empty() ? nullptr : uvs.data();
-    v.indices = indices.data();
-    v.texture = texture.view();
-    v.uri = uri.c_str();
-    v.subpath = subpath.c_str();
-    return v;
-  }
-};
-
-using vec3 = std::array<double, 3>;
-
-vec3 unit(vec3 v) {
-  const double l = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-  if (!(l > 1e-300))
-    return {0.0, 0.0, 0.0};
-  return {v[0] / l, v[1] / l, v[2] / l};
-}
-
-// `g`'s triangles (its quads as two each), with its colours and UVs where it has them. A mesh with
-// no normals gets each vertex's as the mean of its faces', as cvcGL gives it one
-// (GeometryNode::ensureNormals).
-Mesh mesh_of(const cvc::geometry &g) {
-  Mesh m;
-  const auto &pts = g.const_points();
-  const std::size_t n = pts.size();
-  m.positions.reserve(3 * n);
-  for (const auto &p : pts)
-    m.positions.insert(m.positions.end(), {float(p[0]), float(p[1]), float(p[2])});
-  const auto tri = [&](std::uint64_t a, std::uint64_t b, std::uint64_t c) {
-    if (a < n && b < n && c < n)
-      m.indices.insert(m.indices.end(),
-                       {std::uint32_t(a), std::uint32_t(b), std::uint32_t(c)});
-  };
-  m.indices.reserve(3 * g.const_tris().size() + 6 * g.const_quads().size());
-  for (const auto &t : g.const_tris())
-    tri(t[0], t[1], t[2]);
-  for (const auto &q : g.const_quads()) {
-    tri(q[0], q[1], q[2]);
-    tri(q[0], q[2], q[3]);
-  }
-  std::vector<vec3> sum(n, vec3{0.0, 0.0, 0.0});
-  if (g.const_normals().size() == n) {
-    for (std::size_t i = 0; i < n; ++i)
-      sum[i] = {g.const_normals()[i][0], g.const_normals()[i][1], g.const_normals()[i][2]};
-  } else {
-    for (std::size_t i = 0; i + 2 < m.indices.size(); i += 3) {
-      const auto &a = pts[m.indices[i]], &b = pts[m.indices[i + 1]], &c = pts[m.indices[i + 2]];
-      const double u[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
-      const double v[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
-      const vec3 f = unit({u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2],
-                           u[0] * v[1] - u[1] * v[0]});
-      for (int k = 0; k < 3; ++k)
-        for (int j = 0; j < 3; ++j)
-          sum[m.indices[i + k]][j] += f[j];
-    }
-  }
-  m.normals.reserve(3 * n);
-  for (const vec3 &s : sum) {
-    vec3 u = unit(s);
-    if (u[0] == 0.0 && u[1] == 0.0 && u[2] == 0.0)
-      u = {0.0, 0.0, 1.0};
-    m.normals.insert(m.normals.end(), {float(u[0]), float(u[1]), float(u[2])});
-  }
-  if (n && g.const_colors().size() == n) {
-    m.colors.reserve(3 * n);
-    for (const auto &c : g.const_colors())
-      m.colors.insert(m.colors.end(), {float(c[0]), float(c[1]), float(c[2])});
-  }
-  if (n && g.const_uvs().size() == n) {
-    m.uvs.reserve(2 * n);
-    for (const auto &t : g.const_uvs())
-      m.uvs.insert(m.uvs.end(), {float(t[0]), float(t[1])});
-  }
-  return m;
-}
 
 // ---- the stage ---------------------------------------------------------------------------------
 
@@ -381,7 +244,6 @@ void stage_of(const ari::Scene &scene, const ari::SceneMirror &mirror, Stage &ou
 // What the drain keeps between frames. A mesh whose picture is made as the scene runs (a swarm's
 // fog on its ground) is marked changed for every new picture: its buffers are read once.
 struct DrainState {
-  std::uint64_t last_key = 0; // mesh keys, never used again
   struct Kept {
     std::shared_ptr<const cvc::geometry> geometry;
     Mesh mesh;
@@ -594,7 +456,7 @@ struct Drain final : ari::SceneMirror::visitor {
     Mesh m;
     if (n.mesh.geometry)
       m = mesh_of(*n.mesh.geometry);
-    m.key = ++state.last_key;
+    m.key = ++rt.last_mesh_key;
     m.uri = n.mesh.uri;
     m.subpath = n.mesh.subpath;
     drape(n, m);
@@ -720,7 +582,7 @@ struct Drain final : ari::SceneMirror::visitor {
 
     // Everything a pointer below names lives to the end of this call.
     Mesh mesh, look_mesh;
-    cvc_ue_mesh mesh_view, look_mesh_view;
+    cvc_ue_mesh mesh_view, look_mesh_view, chassis_view, wheel_view;
     if (n.kind == ari::mirror_kind::mesh && (added || (what & dirty::geometry))) {
       if (n.mesh.texture) {
         mesh_view = read_painted(n).view();
@@ -751,6 +613,7 @@ struct Drain final : ari::SceneMirror::visitor {
       if (s.wheels_per > 0) {
         in.wheels = each(s.wheels, 6 * std::size_t(s.wheels_per));
         in.wheels_per = in.wheels ? static_cast<uint32_t>(s.wheels_per) : 0;
+        in.wheels_derived = in.wheels && rt.motion && rt.motion->rolls(n.id) ? 1 : 0;
       }
       if (added || (what & dirty::look)) {
         const ari::mirror_look &l = s.look;
@@ -764,14 +627,26 @@ struct Drain final : ari::SceneMirror::visitor {
         look.chassis = l.vehicle.chassis.c_str();
         look.wheel = l.vehicle.wheel.c_str();
         look.rig_file = l.vehicle.rig_file.c_str();
-        if (l.k == ari::mirror_look::kind::vehicle) {
+        if (const shim::FittedVehicle *v = rt.motion ? rt.motion->vehicle(n.id) : nullptr) {
+          look.kind = CVC_UE_LOOK_VEHICLE;
+          look.size = v->size;
+          chassis_view = v->chassis.view();
+          look.chassis_mesh = &chassis_view;
+          wheel_view = v->wheel.view();
+          look.wheel_mesh = &wheel_view;
+          look.wheel_mirror = v->wheel_mirror;
+          look.hub_count = static_cast<uint32_t>(v->hubs.size());
+          look.hubs = v->hub_values.data();
+          std::copy(v->paint.begin(), v->paint.end(), look.paint);
+          look.own_paint = v->own_paint ? 1 : 0;
+        } else if (l.k == ari::mirror_look::kind::vehicle) {
           look.kind = CVC_UE_LOOK_VEHICLE;
         } else {
           look.kind = CVC_UE_LOOK_MESH;
           // The instances are there without it: the host stands something else in its place.
           try {
             look_mesh = read_look(l);
-            look_mesh.key = ++state.last_key;
+            look_mesh.key = ++rt.last_mesh_key;
             if (!look_mesh.indices.empty()) {
               look_mesh_view = look_mesh.view();
               look.mesh = &look_mesh_view;

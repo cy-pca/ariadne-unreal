@@ -167,10 +167,24 @@ void find_worlds(const std::vector<ari::SceneNode> &nodes, std::map<std::string,
 }
 
 void find_swarms(const std::vector<ari::SceneNode> &nodes, const std::string &prefix,
-                 std::vector<std::string> &out) {
+                 std::vector<shim::Swarm> &out) {
   for (const ari::SceneNode &n : nodes) {
-    if (n.type == "nav_swarm")
-      out.push_back(ari::resolve_bind(prefix, n.props.str("keys", "swarm")));
+    if (n.type == "nav_swarm") {
+      shim::Swarm s;
+      s.keys = ari::resolve_bind(prefix, n.props.str("keys", "swarm"));
+      for (const ari::SceneNode &c : n.children) {
+        const std::string layer = c.type == "swarm_layer" ? c.props.str("layer") : std::string();
+        if (layer == "agents") {
+          s.agents = c.id;
+          s.look = c.props.str("look", "humvee");
+        } else if (layer == "flags") {
+          s.flags.push_back(c.id);
+        } else if (layer == "follow") {
+          s.follows.push_back(c.id);
+        }
+      }
+      out.push_back(std::move(s));
+    }
     find_swarms(n.children, prefix, out);
   }
 }
@@ -222,6 +236,13 @@ cvc_ue_runtime *cvc_ue_create(const char *prefix) {
     rt->app = std::make_unique<cvc::app>();
     rt->scene_adapter = std::make_unique<ari::MirrorSceneAdapter>(*rt->app);
     rt->scene_adapter->set_fixed_dt(0.0); // time passes only as cvc_ue_tick and cvc_ue_step say
+    rt->scene_adapter->register_node_type(
+        shim::kMotionNode,
+        [raw = rt.get()](ari::mirror_context &ctx, const ari::SceneNode &n, ari::mirror_id parent,
+                         std::shared_ptr<ari::mirror_driver> &driver) {
+          driver = std::make_shared<shim::Motion>(*raw);
+          return ctx.mirror.add(parent, n.id, ari::mirror_kind::group, n.type);
+        });
     rt->art = std::make_unique<ari::AppRuntime>(*rt->app, rt->prefix, rt->scene_adapter.get());
     cvc_ue_runtime *raw = rt.get();
     rt->art->set_warning_listener([raw](const std::string &w) { raw->warn(w); });
@@ -247,6 +268,11 @@ cvc_ue_runtime *cvc_ue_create(const char *prefix) {
       find_worlds(lr.scene.nodes, raw->worlds);
       raw->swarms.clear();
       find_swarms(lr.scene.nodes, raw->prefix, raw->swarms);
+      if (raw->scene.node_types.count("nav_swarm") || raw->scene.node_types.count("entity_layer")) {
+        ari::SceneNode motion;
+        motion.id = motion.type = shim::kMotionNode;
+        lr.scene.nodes.push_back(std::move(motion));
+      }
     });
     g_create_error.clear();
     return rt.release();
@@ -302,6 +328,7 @@ int32_t cvc_ue_enable_net(cvc_ue_runtime *rt, const char *allow) {
     const std::string why = rt->art->enable_net(config);
     if (!why.empty())
       return rt->fail(CVC_UE_E_NET, "enable_net: " + why);
+    rt->net = true;
     return CVC_UE_OK;
   })
 }
@@ -372,11 +399,14 @@ int32_t cvc_ue_fetch_data(cvc_ue_runtime *rt, double timeout_seconds) {
     rt->frame(0.0); // the document sees what finished
     // A swarm builds its world from its city on a thread of its own, and is in the scene only then.
     const auto building = [rt] {
-      return std::any_of(rt->swarms.begin(), rt->swarms.end(), [rt](const std::string &keys) {
-        return ari::read_or<int>(*rt->app, keys + cvc::state::SEPARATOR + "stats.building", 0) != 0;
+      return std::any_of(rt->swarms.begin(), rt->swarms.end(), [rt](const shim::Swarm &s) {
+        return ari::read_or<int>(*rt->app, s.keys + cvc::state::SEPARATOR + "stats.building", 0) !=
+               0;
       });
     };
-    while (building() && std::chrono::steady_clock::now() < deadline) {
+    // (Its vehicles are there then, and their models asked for.)
+    while ((building() || !rt->vehicles.waiting().empty()) &&
+           std::chrono::steady_clock::now() < deadline) {
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
       rt->frame(0.0);
     }
@@ -391,7 +421,7 @@ int32_t cvc_ue_tick(cvc_ue_runtime *rt, double dt_seconds) {
     return rt->fail(CVC_UE_E_STATE, rt->draining ? "tick: called from a drain's visitor"
                                                  : "tick: no document is loaded");
   CVC_UE_GUARD(rt, {
-    rt->frame(dt_seconds);
+    rt->frame(dt_seconds, dt_seconds > 0.0);
     ++rt->frames;
     return CVC_UE_OK;
   })
@@ -402,10 +432,15 @@ int32_t cvc_ue_step(cvc_ue_runtime *rt, uint32_t frames) {
     return CVC_UE_E_ARG;
   if (!rt->loaded)
     return rt->fail(CVC_UE_E_STATE, "step: no document is loaded");
-  for (uint32_t i = 0; i < frames; ++i)
-    if (const int32_t rc = cvc_ue_tick(rt, kStepSeconds); rc != CVC_UE_OK)
-      return rc;
-  return CVC_UE_OK;
+  if (rt->draining)
+    return rt->fail(CVC_UE_E_STATE, "step: called from a drain's visitor");
+  CVC_UE_GUARD(rt, {
+    for (uint32_t i = 0; i < frames; ++i) {
+      rt->frame(kStepSeconds);
+      ++rt->frames;
+    }
+    return CVC_UE_OK;
+  })
 }
 
 int32_t cvc_ue_set_aspect(cvc_ue_runtime *rt, const char *viewer, double aspect) {
